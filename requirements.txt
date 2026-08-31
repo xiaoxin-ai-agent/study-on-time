@@ -1,0 +1,3 @@
+# StudyOnTime - 专注时间提醒助手
+# Python 标准库 tkinter 无需安装，Windows 自带
+# 无需额外依赖

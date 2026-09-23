@@ -90,104 +90,116 @@ def _concat(*tracks):
     return result
 
 
+
+def _mallet(freq, duration, amplitude=0.5):
+    """木琴/马林巴音色: 基频+快速衰减泛音, 清亮电子感(类似手机提示音)"""
+    n = int(SAMPLE_RATE * duration)
+    out = []
+    for i in range(n):
+        t = i / SAMPLE_RATE
+        env = math.exp(-6 * t)  # 快速指数衰减=敲击感
+        val = (amplitude * math.sin(2 * math.pi * freq * t)
+               + amplitude * 0.5 * math.sin(2 * math.pi * freq * 4 * t) * math.exp(-12 * t)
+               + amplitude * 0.25 * math.sin(2 * math.pi * freq * 5.4 * t) * math.exp(-20 * t))
+        out.append(val * env)
+    return out
+
+
+def _pluck(freq, duration, amplitude=0.5):
+    """电子拨弦音色(微信提示音类): 正弦+颤音+快衰减"""
+    n = int(SAMPLE_RATE * duration)
+    out = []
+    for i in range(n):
+        t = i / SAMPLE_RATE
+        env = math.exp(-4 * t)
+        vibrato = 1 + 0.003 * math.sin(2 * math.pi * 6 * t)
+        out.append(amplitude * env * math.sin(2 * math.pi * freq * vibrato * t))
+    return out
+
+
+def _tone_seq(notes, note_dur=0.12, gap=0.02, amp=0.5, mallet=True):
+    """音符序列: [(freq, dur_mult), ...] 或频率列表"""
+    parts = []
+    for item in notes:
+        if isinstance(item, tuple):
+            f, dm = item
+        else:
+            f, dm = item, 1.0
+        d = note_dur * dm
+        tone = _mallet(f, d, amp) if mallet else _pluck(f, d, amp)
+        parts.append(tone)
+        parts.append([0.0] * int(SAMPLE_RATE * gap))
+    return _concat(*parts)
+
+
 # ─────────── 铃声设计 ───────────
 
 def _gen_ding_dong():
     """
-    叮咚门铃 — C5(523Hz) 0.25s → G4(392Hz) 0.6s
-    经典双音，清晰明确，适合专注结束
+    清脆双音 (iOS 提示音风格) — E6→C6 木琴双击，清亮不刺耳
     """
-    tone1 = _envelope_adr(_sine(523, 0.3, 0.5, harmonics=2), attack=0.005, decay=0.25)
-    tone2 = _envelope_adr(_sine(392, 0.7, 0.5, harmonics=3), attack=0.005, decay=0.6)
-    return _concat(tone1, tone2)
+    return _tone_seq([(1318, 1.0), (1046, 2.0)], note_dur=0.15, gap=0.06, amp=0.55)
 
 
 def _gen_morning_bell():
     """
-    晨钟 — 寺院钟声效果
-    基频 220Hz + 泛音 440/660/880Hz，长衰减 2.5s
-    低沉悠远，适合休息结束唤醒
+    日出闹钟 — C5→E5→G5→C6 渐强上行四音，温和唤醒
     """
-    dur = 2.5
-    base = _sine(220, dur, 0.4, harmonics=0)
-    h2 = _sine(440, dur, 0.2, harmonics=0)
-    h3 = _sine(660, dur, 0.12, harmonics=0)
-    h4 = _sine(880, dur, 0.08, harmonics=0)
-    mixed = _mix(base, h2, h3, h4)
-    return _envelope_adr(mixed, attack=0.003, decay=2.0)
+    seq = []
+    for i, f in enumerate([523, 659, 784, 1046]):
+        seq.append((f, 1.0 if i < 3 else 3.0))
+    return _tone_seq(seq, note_dur=0.16, gap=0.05, amp=0.5)
 
 
 def _gen_fanfare():
     """
-    完成 — 三音上升 fanfare: C5→E5→G5，各 0.2s + 长音 0.5s
-    明亮庆祝感，适合全部完成
+    成就达成 — C5→E5→G5→C6→E6 快速琶音 + 结尾长音，游戏成就风格
     """
-    t1 = _envelope_adr(_sine(523, 0.25, 0.4, harmonics=2), attack=0.005, decay=0.2)
-    t2 = _envelope_adr(_sine(659, 0.25, 0.4, harmonics=2), attack=0.005, decay=0.2)
-    t3 = _envelope_adr(_sine(784, 0.25, 0.4, harmonics=2), attack=0.005, decay=0.2)
-    t4 = _envelope_adr(_sine(1047, 0.6, 0.5, harmonics=3), attack=0.005, decay=0.5)
-    return _concat(t1, t2, t3, t4)
+    seq = [(523, 1.0), (659, 1.0), (784, 1.0), (1046, 1.0), (1318, 3.0)]
+    return _tone_seq(seq, note_dur=0.1, gap=0.03, amp=0.5)
 
 
 def _gen_gentle_chime():
     """
-    轻柔钟琴 — 880Hz + 1318Hz，短促 0.8s
-    清脆柔和，通用提醒
+    轻快提示 (微信风格) — G5→C6 电子拨弦双音
     """
-    dur = 0.8
-    t1 = _sine(880, dur, 0.35, harmonics=1)
-    t2 = _sine(1318, dur, 0.2, harmonics=1)
-    mixed = _mix(t1, t2)
-    return _envelope_adr(mixed, attack=0.005, decay=0.7)
+    t1 = _pluck(784, 0.25, 0.5)
+    t2 = _pluck(1046, 0.5, 0.5)
+    return _concat(t1, [0.0] * int(SAMPLE_RATE * 0.03), t2)
 
 
 def _gen_urgent_alarm():
     """
-    急促闹铃 — 1000Hz/1200Hz 交替 3 次，各 0.15s
-    强提醒，适合需要立即注意的场景
+    雷达闹铃 (iOS Radar 风格) — A5/E6 快速交替三轮，强提醒
     """
     beeps = []
     for _ in range(3):
-        b1 = _envelope_adr(_sine(1000, 0.18, 0.5, harmonics=1), attack=0.003, decay=0.12)
-        b2 = _envelope_adr(_sine(1200, 0.18, 0.5, harmonics=1), attack=0.003, decay=0.12)
-        beeps.append(_concat(b1, b2))
+        b = _tone_seq([(880, 1.0), (1318, 1.0)], note_dur=0.11, gap=0.02, amp=0.5)
+        beeps.append(b)
+        beeps.append([0.0] * int(SAMPLE_RATE * 0.08))
     return _concat(*beeps)
 
 
 def _gen_wind_chime():
     """
-    风铃 — 4 个不同频率随机延迟叠加，总时长 2s
-    轻盈空灵，适合柔和提醒
+    木琴琶音 (Marimba 风格) — C大调五声上行两轮，轻盈灵动
     """
-    freqs = [880, 1108, 1318, 1568]
-    total_dur = 2.0
-    total_n = int(SAMPLE_RATE * total_dur)
-    result = [0.0] * total_n
-    random.seed(42)  # 固定随机种子保证可复现
-    for freq in freqs:
-        # 每个音延迟不同
-        delay = random.uniform(0, 0.5)
-        dur = random.uniform(1.0, 1.5)
-        tone = _envelope_adr(_sine(freq, dur, 0.25, harmonics=1), attack=0.01, decay=dur * 0.8)
-        start = int(delay * SAMPLE_RATE)
-        for i in range(len(tone)):
-            if start + i < total_n:
-                result[start + i] += tone[i]
-    # 归一化
-    max_val = max(abs(s) for s in result) or 1
-    return [s / max_val * 0.6 for s in result]
+    seq1 = [523, 587, 659, 784, 880, 1046]
+    seq2 = [1046, 880, 784, 659]
+    all_notes = [(f, 1.0) for f in seq1] + [(f, 1.5) for f in seq2]
+    return _tone_seq(all_notes, note_dur=0.13, gap=0.02, amp=0.45)
 
 
 # ─────────── 铃声注册表 ───────────
 
 # (文件名, 显示名, 生成函数, 适用场景)
 SOUNDS = [
-    ("ding-dong",      "叮咚门铃",   _gen_ding_dong,     "专注结束"),
-    ("morning-bell",   "晨钟",       _gen_morning_bell,  "休息结束"),
-    ("fanfare",        "完成号角",   _gen_fanfare,       "全部完成"),
-    ("gentle-chime",   "轻柔钟琴",   _gen_gentle_chime,  "通用提醒"),
-    ("urgent-alarm",   "急促闹铃",   _gen_urgent_alarm,  "强提醒"),
-    ("wind-chime",     "风铃",       _gen_wind_chime,    "柔和提醒"),
+    ("ding-dong",      "清脆双音",   _gen_ding_dong,     "专注结束"),
+    ("morning-bell",   "日出闹钟",   _gen_morning_bell,  "休息结束"),
+    ("fanfare",        "成就达成",   _gen_fanfare,       "全部完成"),
+    ("gentle-chime",   "轻快提示",   _gen_gentle_chime,  "通用提醒"),
+    ("urgent-alarm",   "雷达闹铃",   _gen_urgent_alarm,  "强提醒"),
+    ("wind-chime",     "木琴琶音",   _gen_wind_chime,    "柔和提醒"),
 ]
 
 

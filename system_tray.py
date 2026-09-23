@@ -1,15 +1,28 @@
 """
-系统托盘模块 v5
+系统托盘模块 v5.1
 - ctypes Shell_NotifyIconW 创建托盘图标
 - 右键菜单：显示/暂停/跳过/停止/退出
 - tooltip 显示当前状态
+
+v5.1 修复:
+  - Python 3.9 的 ctypes.wintypes 没有 WNDPROC/LRESULT，改为自定义
+  - WNDCLASS/NOTIFYICONDATA 移到模块级，只定义一次
+  - 回调函数持有引用防止被 GC
+  - 托盘线程异常兜底，不影响主程序
 """
 import ctypes
 import threading
-from ctypes import wintypes, Structure, sizeof
+import traceback
+from ctypes import wintypes, Structure, sizeof, byref
 
 
-# Windows API 常量
+# ─────────── Windows 常量与类型 ───────────
+# wintypes 中缺失的类型，自己定义
+LRESULT = ctypes.c_ssize_t
+WPARAM = ctypes.c_size_t
+LPARAM = ctypes.c_ssize_t
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, WPARAM, LPARAM)
+
 NIM_ADD = 0x00000000
 NIM_MODIFY = 0x00000001
 NIM_DELETE = 0x00000002
@@ -24,12 +37,18 @@ WM_TRAYICON = WM_USER + 20
 WM_LBUTTONDBLCLK = 0x0203
 WM_RBUTTONUP = 0x0205
 WM_LBUTTONUP = 0x0202
+WM_CLOSE = 0x0010
+WM_DESTROY = 0x0002
+WM_NULL = 0x0000
 
 TPM_RIGHTALIGN = 0x0008
 TPM_BOTTOMALIGN = 0x0020
 TPM_RETURNCMD = 0x0100
 
-GWL_WNDPROC = -4
+IDI_APPLICATION = 32512
+IDI_INFORMATION = 32514
+
+MF_SEPARATOR = 0x00000800
 
 
 class NOTIFYICONDATA(Structure):
@@ -50,6 +69,21 @@ class NOTIFYICONDATA(Structure):
     ]
 
 
+class WNDCLASS(Structure):
+    _fields_ = [
+        ("style", wintypes.UINT),
+        ("lpfnWndProc", WNDPROC),
+        ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int),
+        ("hInstance", wintypes.HINSTANCE),
+        ("hIcon", wintypes.HICON),
+        ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HBRUSH),
+        ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR),
+    ]
+
+
 class POINT(Structure):
     _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
 
@@ -65,6 +99,54 @@ class MSG(Structure):
     ]
 
 
+user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
+shell32 = ctypes.windll.shell32
+
+# ─────────── API 原型声明（修复 OverflowError）───────────
+# 64 位 Windows 上句柄/LPARAM 可超 32 位；ctypes 默认按 c_int
+# 转换参数会导致 "int too long to convert"。必须显式声明原型。
+HINSTANCE = wintypes.HINSTANCE
+HMENU = wintypes.HMENU
+LPVOID = ctypes.c_void_p
+
+user32.DefWindowProcW.restype = LRESULT
+user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
+user32.CreateWindowExW.restype = wintypes.HWND
+user32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                   wintypes.DWORD, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_int,
+                                   wintypes.HWND, HMENU, HINSTANCE, LPVOID]
+user32.RegisterClassW.restype = wintypes.ATOM
+user32.RegisterClassW.argtypes = [LPVOID]
+user32.GetMessageW.restype = ctypes.c_int
+user32.GetMessageW.argtypes = [LPVOID, wintypes.HWND, wintypes.UINT, wintypes.UINT]
+user32.TranslateMessage.argtypes = [LPVOID]
+user32.DispatchMessageW.argtypes = [LPVOID]
+user32.PostQuitMessage.argtypes = [ctypes.c_int]
+user32.DestroyWindow.argtypes = [wintypes.HWND]
+user32.PostMessageW.restype = wintypes.BOOL
+user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
+user32.LoadIconW.restype = wintypes.HICON
+user32.LoadIconW.argtypes = [HINSTANCE, wintypes.LPCWSTR]
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.GetCursorPos.argtypes = [LPVOID]
+user32.CreatePopupMenu.restype = HMENU
+user32.CreatePopupMenu.argtypes = []
+user32.AppendMenuW.restype = wintypes.BOOL
+user32.AppendMenuW.argtypes = [HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+user32.TrackPopupMenu.restype = wintypes.BOOL
+user32.TrackPopupMenu.argtypes = [HMENU, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+                                  ctypes.c_int, wintypes.HWND, LPVOID]
+user32.DestroyMenu.argtypes = [HMENU]
+
+shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, LPVOID]
+
+kernel32.GetModuleHandleW.restype = HINSTANCE
+kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+
+
 class SystemTray:
     def __init__(self, app):
         self.app = app
@@ -72,74 +154,74 @@ class SystemTray:
         self._thread = None
         self._running = False
         self._menu_actions = {}
-        self._old_wndproc = None
+        # 持有 WNDPROC 回调的引用，防止被垃圾回收
+        self._wnd_proc_ref = WNDPROC(self._wnd_proc)
+        self._ready = threading.Event()
+        self._lock = threading.Lock()
 
     def start(self):
         """在独立线程中创建隐藏窗口 + 托盘图标"""
         self._running = True
-        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread = threading.Thread(target=self._run_safe, daemon=True)
         self._thread.start()
+        # 等待托盘线程就绪（最多2秒，不阻塞主程序）
+        self._ready.wait(timeout=2.0)
+        return self._ready.is_set()
 
     def stop(self):
-        """移除托盘图标"""
+        """移除托盘图标并结束托盘线程"""
         self._running = False
         if self._hwnd:
             try:
-                ctypes.windll.user32.PostMessageW(self._hwnd, 0x0010, 0, 0)  # WM_CLOSE
+                user32.PostMessageW(self._hwnd, WM_CLOSE, 0, 0)
             except Exception:
                 pass
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+
+    def _run_safe(self):
+        """托盘线程入口（异常兜底）"""
+        try:
+            self._run()
+        except Exception:
+            traceback.print_exc()
 
     def _run(self):
         """托盘窗口的消息循环"""
-        user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-
         hInstance = kernel32.GetModuleHandleW(None)
 
-        # 注册窗口类
         wnd_class = "StudyOnTimeTray"
-        WNDCLASS = Structure
-        class WNDCLASS(Structure):
-            _fields_ = [
-                ("style", wintypes.UINT),
-                ("lpfnWndProc", wintypes.WNDPROC),
-                ("cbClsExtra", ctypes.c_int),
-                ("cbWndExtra", ctypes.c_int),
-                ("hInstance", wintypes.HINSTANCE),
-                ("hIcon", wintypes.HICON),
-                ("hCursor", wintypes.HANDLE),
-                ("hbrBackground", wintypes.HBRUSH),
-                ("lpszMenuName", wintypes.LPCWSTR),
-                ("lpszClassName", wintypes.LPCWSTR),
-            ]
-
         wc = WNDCLASS()
         wc.style = 0
-        wc.lpfnWndProc = self._wnd_proc
+        wc.lpfnWndProc = self._wnd_proc_ref
         wc.cbClsExtra = 0
         wc.cbWndExtra = 0
         wc.hInstance = hInstance
-        wc.hIcon = 0
+        wc.hIcon = user32.LoadIconW(None, wintypes.LPCWSTR(IDI_INFORMATION))
         wc.hCursor = 0
         wc.hbrBackground = 0
         wc.lpszMenuName = None
         wc.lpszClassName = wnd_class
 
-        user32.RegisterClassW(byref(wc))
+        if not user32.RegisterClassW(byref(wc)):
+            # 已注册过（例如上次退出未清理），直接复用
+            pass
 
         self._hwnd = user32.CreateWindowExW(
             0, wnd_class, "StudyOnTime Tray", 0,
             0, 0, 0, 0, 0, 0, hInstance, None
         )
+        if not self._hwnd:
+            raise RuntimeError(f"CreateWindowExW 失败: {ctypes.GetLastError()}")
 
-        # 创建托盘图标
         self._add_icon()
+        self._ready.set()
 
         # 消息循环
         msg = MSG()
         while self._running:
             ret = user32.GetMessageW(byref(msg), None, 0, 0)
-            if ret <= 0:
+            if ret == 0 or ret == -1:
                 break
             user32.TranslateMessage(byref(msg))
             user32.DispatchMessageW(byref(msg))
@@ -148,12 +230,7 @@ class SystemTray:
 
     def _add_icon(self):
         """添加托盘图标"""
-        user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-
-        # 加载系统图标
-        hIcon = user32.LoadIconW(0, 32514)  # IDI_INFORMATION
-
+        hIcon = user32.LoadIconW(None, wintypes.LPCWSTR(IDI_INFORMATION))
         nid = NOTIFYICONDATA()
         nid.cbSize = sizeof(NOTIFYICONDATA)
         nid.hWnd = self._hwnd
@@ -162,68 +239,69 @@ class SystemTray:
         nid.uCallbackMessage = WM_TRAYICON
         nid.hIcon = hIcon
         nid.szTip = "StudyOnTime 专注时间助手"
-
-        user32.Shell_NotifyIconW(NIM_ADD, byref(nid))
+        shell32.Shell_NotifyIconW(NIM_ADD, byref(nid))
 
     def _delete_icon(self):
-        user32 = ctypes.windll.user32
+        if not self._hwnd:
+            return
         nid = NOTIFYICONDATA()
         nid.cbSize = sizeof(NOTIFYICONDATA)
         nid.hWnd = self._hwnd
         nid.uID = 1
-        user32.Shell_NotifyIconW(NIM_DELETE, byref(nid))
+        shell32.Shell_NotifyIconW(NIM_DELETE, byref(nid))
 
     def update_tooltip(self, text):
-        """更新 tooltip"""
+        """更新 tooltip（从任意线程调用安全）"""
         if not self._hwnd:
             return
-        user32 = ctypes.windll.user32
         nid = NOTIFYICONDATA()
         nid.cbSize = sizeof(NOTIFYICONDATA)
         nid.hWnd = self._hwnd
         nid.uID = 1
         nid.uFlags = NIF_TIP
         nid.szTip = text[:127]
-        user32.Shell_NotifyIconW(NIM_MODIFY, byref(nid))
+        shell32.Shell_NotifyIconW(NIM_MODIFY, byref(nid))
 
     def _wnd_proc(self, hwnd, msg, wparam, lparam):
         """托盘窗口的消息处理"""
-        user32 = ctypes.windll.user32
-
         if msg == WM_TRAYICON:
-            if lparam == WM_LBUTTONDBLCLK:
-                # 双击 → 显示主窗口
-                self.app.root.after(0, self.app._show_from_tray)
-            elif lparam == WM_RBUTTONUP:
-                # 右键 → 显示菜单
+            mouse = lparam & 0xFFFF if lparam else lparam
+            if mouse == WM_LBUTTONDBLCLK:
+                self._post_to_app("show")
+            elif mouse == WM_RBUTTONUP:
                 self._show_menu()
-            elif lparam == WM_LBUTTONUP:
-                self.app.root.after(0, self.app._show_from_tray)
-        elif msg == 0x0010:  # WM_CLOSE
-            self._running = False
+            elif mouse == WM_LBUTTONUP:
+                self._post_to_app("show")
+        elif msg == WM_DESTROY:
             user32.PostQuitMessage(0)
+        elif msg == WM_CLOSE:
+            self._running = False
+            user32.DestroyWindow(hwnd)
+            return 0
 
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
+    def _post_to_app(self, action):
+        """把动作安全地抛回 tkinter 主线程执行"""
+        try:
+            self.app.root.after(0, lambda: self._dispatch(action))
+        except Exception:
+            pass
+
     def _show_menu(self):
-        """显示右键菜单"""
-        user32 = ctypes.windll.user32
+        """显示右键菜单（在托盘线程中直接调用，TrackPopupMenu 阻塞直到选择）"""
         pos = POINT()
         user32.GetCursorPos(byref(pos))
         user32.SetForegroundWindow(self._hwnd)
 
         menu = user32.CreatePopupMenu()
 
-        # 菜单项
         engine = self.app.engine
-        is_running = engine.is_running
-
-        labels = []
         if engine.phase.value == "idle":
-            labels = [("开始专注", "start"), ("退出", "exit")]
+            labels = [("显示主窗口", "show"), ("开始专注", "start"), ("退出", "exit")]
         elif engine.is_alerting:
-            labels = [("确认继续", "confirm"), ("显示主窗口", "show"), ("退出", "exit")]
-        elif is_running:
+            labels = [("显示主窗口", "show"), ("确认继续", "confirm"), ("退出", "exit")]
+        elif engine.is_running:
             labels = [("显示主窗口", "show"), ("暂停", "pause"), ("跳过", "skip"),
                       ("停止", "stop"), ("退出", "exit")]
         else:
@@ -231,7 +309,7 @@ class SystemTray:
 
         for i, (label, action) in enumerate(labels):
             if action == "exit":
-                user32.AppendMenuW(menu, 0x00000800, 0, "")  # MF_SEPARATOR
+                user32.AppendMenuW(menu, MF_SEPARATOR, 0, "")
             user32.AppendMenuW(menu, 0, i + 1, label)
             self._menu_actions[i + 1] = action
 
@@ -239,30 +317,27 @@ class SystemTray:
             menu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
             pos.x, pos.y, 0, self._hwnd, None
         )
-
         user32.DestroyMenu(menu)
 
         if cmd > 0:
             action = self._menu_actions.get(cmd, "")
             if action:
-                self.app.root.after(0, lambda: self._dispatch(action))
+                self._post_to_app(action)
 
     def _dispatch(self, action):
+        """在主线程中执行托盘菜单动作"""
+        app = self.app
         if action == "show":
-            self.app._show_from_tray()
+            app._show_from_tray()
         elif action == "start":
-            self.app._toggle_start()
+            app._toggle_start()
         elif action == "pause":
-            self.app._toggle_start()
+            app._toggle_start()
         elif action == "skip":
-            self.app._skip()
+            app._skip()
         elif action == "stop":
-            self.app._stop()
+            app._stop()
         elif action == "confirm":
-            self.app._on_alert_confirm()
+            app._on_alert_confirm()
         elif action == "exit":
-            self.app._quit_from_tray()
-
-
-# 导入 byref
-from ctypes import byref
+            app._quit_from_tray()

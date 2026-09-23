@@ -224,6 +224,20 @@ class TimerEngine:
         else:
             self._enter_focus()
 
+    def rewind(self, seconds=60):
+        """回退指定秒数（对照 gnome-pomodoro timer.shorten）"""
+        if not self._running or self._paused:
+            return
+        # 结束时间后移 = 剩余时间增加
+        self._end_time += seconds
+        self.remaining = max(0, int(self._end_time - time.time()))
+        # 不超过会话总时长
+        if self.remaining > self.total_seconds:
+            self._end_time = time.time() + self.total_seconds
+            self.remaining = self.total_seconds
+        if self.on_tick:
+            self.on_tick(self.remaining, self.total_seconds, self.phase)
+
     def pause(self):
         if self._running and not self._paused:
             self._paused = True

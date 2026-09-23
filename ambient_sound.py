@@ -15,7 +15,7 @@ AMBIENT_DIR = os.path.join(os.path.expanduser("~"), ".studyontime", "ambient_sou
 SOUNDS = {
     "rain": "雨声",
     "wind": "风声",
-    "coffee_shop": "咖啡馆",
+    "stream": "小河流水",
     "ocean": "海浪",
 }
 
@@ -88,23 +88,35 @@ def _generate_wind(filepath):
     _write_wav(filepath, samples, sample_rate)
 
 
-def _generate_coffee_shop(filepath):
-    """咖啡馆：中频噪音 + 随机低语"""
+def _generate_stream(filepath):
+    """小河流水：宽带流水噪音 + 随机水泡声（与雨/风明显区分）"""
     import math
 
     duration = 10
     sample_rate = 22050
     n = int(duration * sample_rate)
     samples = []
-    prev = 0
+    prev1 = 0   # 低通（水流底色）
+    prev2 = 0   # 高通分支（流水嘶嘶声）
+    bubble_until = -1
+    bubble_f0 = bubble_df = bubble_amp = 0.0
     for i in range(n):
         t = i / sample_rate
-        val = random.gauss(0, 0.15)
-        val = 0.5 * prev + 0.5 * val
-        prev = val
-        # 偶尔的杯子碰撞声
-        if random.random() < 0.0005:
-            val += 0.3 * math.sin(t * 2 * math.pi * 800)
+        raw = random.gauss(0, 0.22)
+        prev1 = 0.55 * prev1 + 0.45 * raw          # 柔和底色（区别于雨声的0.6/0.4+滴答）
+        hiss = raw - prev1                          # 高通分量: 流水嘶嘶
+        val = 0.75 * prev1 + 0.45 * hiss
+        # 随机气泡: 短促上滑音（咕噜感, 雨声没有）
+        if i >= bubble_until and random.random() < 0.0012:
+            bubble_until = i + int(0.04 * sample_rate)      # 40ms 气泡
+            bubble_f0 = random.uniform(300, 900)            # 起始频率
+            bubble_df = random.uniform(400, 1200)           # 上滑量
+            bubble_amp = random.uniform(0.12, 0.3)
+        if i < bubble_until:
+            k = (i - (bubble_until - int(0.04 * sample_rate))) / (0.04 * sample_rate)
+            f = bubble_f0 + bubble_df * k
+            env = math.sin(math.pi * k)                     # 中间响两头轻
+            val += bubble_amp * env * math.sin(2 * math.pi * f * t)
         samples.append(val)
     _write_wav(filepath, samples, sample_rate)
 
@@ -145,7 +157,7 @@ def _write_wav(filepath, samples, sample_rate):
 _GENERATORS = {
     "rain": _generate_rain,
     "wind": _generate_wind,
-    "coffee_shop": _generate_coffee_shop,
+    "stream": _generate_stream,
     "ocean": _generate_ocean,
 }
 

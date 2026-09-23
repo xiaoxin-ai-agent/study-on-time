@@ -1,9 +1,8 @@
 """
 视觉特效模块 v3.1 - 炫酷提醒效果
 1. 主窗口边框呼吸闪烁（红/绿渐变）
-2. 弹窗抖动效果
+2. 窗口抖动（保留供其他场景调用）
 3. 全屏边缘光晕闪烁（鼠标穿透，不阻挡点击）
-4. 时间数字脉冲缩放动画
 """
 import tkinter as tk
 import ctypes
@@ -16,11 +15,11 @@ class VisualEffect:
     # 光晕中心区的透明色（用 -transparentcolor 让该色区域鼠标穿透）
     _TRANSPARENT_COLOR = "#ff00ff"  # 纯洋红，UI 中不会用到
 
-    # 颜色配置
+    # 颜色配置（对齐主题 v6.1: 珊瑚橙专注 / 翡翠绿休息 / 暖金完成）
     COLORS = {
-        "focus": {"primary": "#ff6b6b", "secondary": "#e94560", "glow": "#ff4444"},
-        "rest": {"primary": "#0f9d8f", "secondary": "#20bf6b", "glow": "#00ff88"},
-        "complete": {"primary": "#feca57", "secondary": "#ff9ff3", "glow": "#ffeaa7"},
+        "focus": {"primary": "#ff8a4c", "secondary": "#ff5d6c", "glow": "#ffb17a"},
+        "rest": {"primary": "#3ddc97", "secondary": "#2bb3a3", "glow": "#8ff5c9"},
+        "complete": {"primary": "#fbbf24", "secondary": "#f59e0b", "glow": "#fde68a"},
     }
 
     def __init__(self, app):
@@ -48,7 +47,6 @@ class VisualEffect:
         if not self._active:
             return
         self._start_border_pulse()
-        self._start_time_pulse()
         self._start_edge_glow()
 
     def stop_effect(self):
@@ -85,21 +83,6 @@ class VisualEffect:
             pass
         self._border_phase += 1
         self.root.after(300, self._start_border_pulse)
-
-    # ─────────── 2. 时间数字脉冲缩放 ───────────
-    def _start_time_pulse(self):
-        if not self._active:
-            return
-        sizes = [68, 72, 68, 64]
-        colors = [Theme.TEXT_BRIGHT, self.colors["glow"],
-                  Theme.TEXT_BRIGHT, self.colors["primary"]]
-        idx = self._border_phase % len(sizes)
-        try:
-            self.app.time_label.config(font=("Segoe UI", sizes[idx], "bold"),
-                                       fg=colors[idx])
-        except Exception:
-            pass
-        self.root.after(300, self._start_time_pulse)
 
     # ─────────── 3. 全屏边缘光晕（鼠标穿透） ───────────
     def _start_edge_glow(self):

@@ -29,13 +29,6 @@ class Notifier:
         self.stop_alert()
         self._alert_stop.clear()
 
-        # 启动视觉特效
-        if self._visual_effect:
-            try:
-                self._visual_effect.start_effect(alert_type)
-            except Exception:
-                pass
-
         # 连续铃声
         if self.config.get("sound_enabled", True):
             continuous = self.config.get("continuous_alert", True)

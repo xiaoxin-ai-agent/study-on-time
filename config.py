@@ -25,6 +25,9 @@ DEFAULT_CONFIG = {
     "alert_duration": 15,           # 连续铃声持续秒数
     "alert_interval": 2,            # 连续铃声间隔秒数
 
+    # ── 外观 ──
+    "dark_theme": False,
+
     # ── 声音类型 ──
     "sound_focus_end": "ding-dong",
     "sound_rest_end": "morning-bell",

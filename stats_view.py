@@ -138,6 +138,9 @@ class StatsView:
         style.configure("Treeview.Heading", background=Theme.BG_INPUT,
                         foreground=Theme.TEXT, borderwidth=0)
         style.map("Treeview", background=[("selected", Theme.ACCENT)])
+        # 行字体颜色 tag 双保险：确保随主题变化（style 缓存在部分环境下不即时刷新）
+        self.tree.tag_configure("row", foreground=Theme.TEXT)
+        self.tree.tag_configure("heading_btn", background=Theme.BG_INPUT)
 
         self.tree.pack(fill="both", expand=True, padx=10, pady=(0, 8))
         self._refresh_history()
@@ -149,7 +152,7 @@ class StatsView:
         type_map = {"focus": "专注", "short_rest": "短休", "long_rest": "长休"}
         status_map = {True: "完成", False: "放弃"}
         for s in sessions[:50]:
-            self.tree.insert("", "end", values=(
+            self.tree.insert("", "end", tags=("row",), values=(
                 s.get("date", ""),
                 s.get("time", ""),
                 type_map.get(s.get("type", ""), s.get("type", "")),
@@ -157,6 +160,16 @@ class StatsView:
                 f'{s.get("minutes", 0)}m',
                 status_map.get(s.get("completed", True), "—"),
             ))
+
+    def refresh_theme(self):
+        """主题切换时刷新表格颜色"""
+        self.tree.tag_configure("row", foreground=Theme.TEXT)
+        style = ttk.Style()
+        style.configure("Treeview", background=Theme.BG_CARD, foreground=Theme.TEXT,
+                        fieldbackground=Theme.BG_CARD, borderwidth=0)
+        style.configure("Treeview.Heading", background=Theme.BG_INPUT,
+                        foreground=Theme.TEXT, borderwidth=0)
+        self._refresh_history()
 
     def refresh(self):
         """刷新所有统计视图"""

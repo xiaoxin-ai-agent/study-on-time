@@ -1,17 +1,20 @@
 """
-StudyOnTime - 专注时间提醒助手 v5
+StudyOnTime - 专注时间提醒助手 v7
 主程序入口 + GUI 界面
 
-v5 变更:
-  - 基于时间戳的精准计时
-  - 任务意图/标签（开始前输入任务名）
-  - 统计图表（7天柱状图 + 会话历史表 + 连续打卡）
-  - 系统托盘（最小化到托盘 + 右键菜单）
-  - 环境音/白噪音（4种内置 + 循环播放）
-  - 迷你模式（置顶小窗口）
-  - 状态持久化（崩溃恢复）
-  - 会话状态区分 completed/abandoned
-  - 开机自启
+v7 界面重构:
+  - 全新双主题 (Midnight Ink / Cloud Paper), 显式 _refresh_theme 原地换肤
+  - 主界面重构: 图标标题栏 / 任务卡 / 计时主卡(阶段 pill + 渐变圆环) /
+    计划 chips / 底部统计栏
+  - 矢量图标替代 emoji (IconButton / draw_icon)
+  - 原生控件替换: OptionMenu→DropdownButton, Checkbutton→ToggleSwitch,
+    Spinbox→NumberStepper, tk.Button→RoundedButton
+  - 空闲时圆环只显示轨道(不再误显示满弧), 删除时间文字呼吸动画
+  - 快捷键: Space 开始/暂停, S 停止, K 跳过, M 迷你模式, T 切主题
+  - DPI 感知 (高分屏清晰)
+
+历史功能: 基于时间戳的精准计时 / 任务意图标签 / 统计图表 / 系统托盘 /
+环境音 / 迷你模式 / 崩溃恢复 / 开机自启
 """
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
@@ -22,7 +25,11 @@ import winreg
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from theme import Theme
+from theme import Theme, set_theme, mix, lighten, darken
+from rounded_widgets import (RoundedFrame, RoundedButton, IconButton,
+                             ToggleSwitch, NumberStepper, DropdownButton,
+                             draw_icon, round_rect)
+from window_effects import apply_rounded
 from config import Config
 from timer_engine import TimerEngine, Phase, STATUS_FILE
 from notifier import Notifier
@@ -33,9 +40,10 @@ from ambient_sound import AmbientPlayer, ensure_ambient_sounds, list_ambient_sou
 from system_tray import SystemTray
 from mini_mode import MiniMode
 
-
 APP_NAME = "StudyOnTime"
 AUTO_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+FONT = "Segoe UI"
 
 
 class StudyOnTimeApp:
@@ -59,9 +67,13 @@ class StudyOnTimeApp:
         self.mini = MiniMode(self)
         self.stats_view = None
         self._in_tray = False
+        self._last_dots = 0
+
+        set_theme(self.config.get("dark_theme", False))
 
         self._setup_window()
         self._build_ui()
+        self._bind_hotkeys()
         self._update_display_idle()
 
         # 检查崩溃恢复
@@ -70,187 +82,533 @@ class StudyOnTimeApp:
     # ─────────── 窗口设置 ───────────
     def _setup_window(self):
         self.root.title("StudyOnTime 专注时间助手")
-        self.root.geometry("500x720")
-        self.root.minsize(480, 680)
-        self.root.configure(bg=Theme.BG)
+        self.root.geometry("520x760")
+        self.root.minsize(500, 720)
+        self.root.configure(bg=Theme.bg)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        # 窗口圆角（Win11 DWM 原生 / Win10 区域裁剪回退）
+        def _apply_corner():
+            mode = apply_rounded(self.root, radius=14)
+            print(f"[窗口圆角] 模式: {mode}")
+        self.root.after(50, _apply_corner)
+
+    # ─────────── 主题注册工具 ───────────
+    def _reg(self, widget, role=None, on_card=False):
+        """注册需要跟随主题换肤的普通 tk 控件。
+        role: 文字色角色 (fg/subtle/accent/pomo/brk/warn), None=不改文字色
+        on_card: True=背景用卡片色, False=背景用页面底色"""
+        lst = self._card_items if on_card else self._page_items
+        lst.append((widget, role))
+        return widget
+
+    @staticmethod
+    def _static_icon(parent, name, size, color, bg=None):
+        """只读矢量图标 (小 Canvas)"""
+        try:
+            cbg = bg or parent["bg"]
+        except (tk.TclError, TypeError, KeyError):
+            cbg = Theme.bg
+        c = tk.Canvas(parent, width=size, height=size, bg=cbg,
+                      highlightthickness=0, bd=0)
+        draw_icon(c, name, size / 2, size / 2, size * 0.62, color, bg=cbg)
+        return c
 
     # ─────────── UI 构建 ───────────
     def _build_ui(self):
-        # ── 顶部标题栏 ──
-        header = tk.Frame(self.root, bg=Theme.BG, height=50)
-        header.pack(fill="x", padx=20, pady=(15, 5))
+        T = Theme
+        self._page_items = []   # [(widget, fg_role)] 页面底色上的控件
+        self._card_items = []   # [(widget, fg_role)] 卡片底色上的控件
+        self._chips = {}        # 计划名 -> RoundedButton
 
-        tk.Label(header, text="StudyOnTime", font=("Segoe UI", 18, "bold"),
-                 bg=Theme.BG, fg=Theme.TEXT_BRIGHT).pack(side="left")
-        tk.Label(header, text="专注时间助手 v5", font=("Segoe UI", 10),
-                 bg=Theme.BG, fg=Theme.TEXT_DIM).pack(side="left", padx=(8, 0), pady=(6, 0))
+        self._build_header()
+        self._build_task_card()
+        self._build_timer_card()
+        self._build_plan_chips()
+        self._build_stats_bar()
+        self._setup_styles()
 
-        btn_row_top = tk.Frame(header, bg=Theme.BG)
-        btn_row_top.pack(side="right")
+    # ---- 标题栏 ----
+    def _build_header(self):
+        T = Theme
+        header = tk.Frame(self.root, bg=T.bg)
+        header.pack(fill="x", padx=20, pady=(14, 8))
+        self._reg(header)
 
-        tk.Button(btn_row_top, text="📊", font=("Segoe UI", 11),
-                  bg=Theme.BG_CARD, fg=Theme.TEXT, bd=0, padx=8, pady=3,
-                  cursor="hand2", command=self._open_stats).pack(side="left", padx=2)
-        tk.Button(btn_row_top, text="⚙", font=("Segoe UI", 11),
-                  bg=Theme.BG_CARD, fg=Theme.TEXT, bd=0, padx=8, pady=3,
-                  cursor="hand2", command=self._open_settings).pack(side="left", padx=2)
+        dot = tk.Canvas(header, width=12, height=12, bg=T.bg,
+                        highlightthickness=0, bd=0)
+        dot.create_oval(1, 1, 11, 11, fill=T.accent, outline="")
+        dot.pack(side="left", pady=(6, 0))
+        self._reg(dot)
+        self._logo_dot = dot
 
-        # ── 任务输入框 ──
-        task_frame = tk.Frame(self.root, bg=Theme.BG)
-        task_frame.pack(fill="x", padx=20, pady=(0, 5))
+        self._reg(tk.Label(header, text="StudyOnTime", font=(FONT, 15, "bold"),
+                           bg=T.bg, fg=T.fg), "fg").pack(side="left", padx=(8, 6))
 
-        tk.Label(task_frame, text="📝", font=("Segoe UI", 10),
-                 bg=Theme.BG, fg=Theme.TEXT_DIM).pack(side="left", padx=(0, 5))
+        btns = tk.Frame(header, bg=T.bg)
+        btns.pack(side="right")
+        self._reg(btns)
+
+        dark = self.config.get("dark_theme", False)
+        self.theme_btn = IconButton(btns, "sun" if dark else "moon",
+                                    command=self._toggle_theme,
+                                    fg=T.subtle, hover_bg=T.btn_active, hover_fg=T.fg)
+        self.theme_btn.pack(side="left", padx=2)
+        self.stats_btn = IconButton(btns, "chart", command=self._open_stats,
+                                    fg=T.subtle, hover_bg=T.btn_active, hover_fg=T.fg)
+        self.stats_btn.pack(side="left", padx=2)
+        self.pip_btn = IconButton(btns, "pip", command=self._enter_mini_mode,
+                                  fg=T.subtle, hover_bg=T.btn_active, hover_fg=T.fg)
+        self.pip_btn.pack(side="left", padx=2)
+        self.gear_btn = IconButton(btns, "gear", command=self._open_settings,
+                                   fg=T.subtle, hover_bg=T.btn_active, hover_fg=T.fg)
+        self.gear_btn.pack(side="left", padx=2)
+        self._header_icon_btns = [self.theme_btn, self.stats_btn,
+                                  self.pip_btn, self.gear_btn]
+
+    # ---- 任务输入卡 ----
+    def _build_task_card(self):
+        T = Theme
+        self.task_frame = RoundedFrame(self.root, bg=T.card, outline=T.card_border,
+                                       radius=12, padx=2, pady=2)
+        self.task_frame.pack(fill="x", padx=20, pady=(0, 8))
+
+        self._task_icon = self._static_icon(self.task_frame.inner, "edit", 22, T.subtle)
+        self._task_icon.pack(side="left", padx=(12, 6))
 
         self.task_var = tk.StringVar()
-        self.task_entry = tk.Entry(task_frame, textvariable=self.task_var,
-                                    font=("Segoe UI", 10), bg=Theme.BG_CARD, fg=Theme.TEXT,
-                                    bd=0, insertbackground=Theme.TEXT, relief="flat")
-        self.task_entry.pack(side="left", fill="x", expand=True, ipady=4)
+        self.task_entry = tk.Entry(self.task_frame.inner, textvariable=self.task_var,
+                                   font=(FONT, 10), bg=T.card, fg=T.fg,
+                                   bd=0, insertbackground=T.fg, relief="flat")
+        self.task_entry.pack(side="left", fill="x", expand=True, ipady=6,
+                             padx=(0, 12))
         self._set_task_placeholder()
-
         self.task_entry.bind("<FocusIn>", self._on_task_focus_in)
         self.task_entry.bind("<FocusOut>", self._on_task_focus_out)
 
-        # ── 主计时卡片 ──
-        card = tk.Frame(self.root, bg=Theme.BG_CARD, relief="flat")
-        card.pack(fill="both", expand=True, padx=20, pady=5)
+    # ---- 计时主卡 ----
+    def _build_timer_card(self):
+        T = Theme
+        self.card = RoundedFrame(self.root, bg=T.card, outline=T.card_border,
+                                 radius=18, anchor="center")
+        self.card.pack(fill="both", expand=True, padx=20, pady=(0, 8))
+        inner = self.card.inner
 
-        self.phase_label = tk.Label(card, text="准备开始", font=("Segoe UI", 14, "bold"),
-                                    bg=Theme.BG_CARD, fg=Theme.TEXT_DIM)
-        self.phase_label.pack(pady=(25, 5))
+        # 阶段 pill + 轮次
+        top_row = tk.Frame(inner, bg=T.card)
+        top_row.pack(fill="x", padx=16, pady=(14, 0))
+        self._reg(top_row, on_card=True)
 
-        self.cycle_label = tk.Label(card, text="", font=("Segoe UI", 10),
-                                    bg=Theme.BG_CARD, fg=Theme.TEXT_DIM)
-        self.cycle_label.pack(pady=(0, 5))
+        self._pill_canvas = tk.Canvas(top_row, width=110, height=24, bg=T.card,
+                                      highlightthickness=0, bd=0)
+        self._pill_canvas.pack(side="left")
+        self._reg(self._pill_canvas, on_card=True)
 
-        # 结束时间提示
-        self.endtime_label = tk.Label(card, text="", font=("Segoe UI", 9),
-                                      bg=Theme.BG_CARD, fg=Theme.TEXT_DIM)
-        self.endtime_label.pack(pady=(0, 5))
+        self.cycle_label = tk.Label(top_row, text="", font=(FONT, 9),
+                                    bg=T.card, fg=T.subtle)
+        self.cycle_label.pack(side="right")
+        self._reg(self.cycle_label, "subtle", on_card=True)
 
-        self.time_label = tk.Label(card, text="25:00", font=("Segoe UI", 68, "bold"),
-                                   bg=Theme.BG_CARD, fg=Theme.TEXT_BRIGHT)
-        self.time_label.pack(pady=5)
+        # 圆环
+        ring_size = 250
+        self._ring_size = ring_size
+        self._ring_canvas = tk.Canvas(inner, width=ring_size, height=ring_size,
+                                      bg=T.card, highlightthickness=0, bd=0)
+        self._ring_canvas.pack(pady=(6, 0))
+        self._reg(self._ring_canvas, on_card=True)
 
-        self.overtime_label = tk.Label(card, text="", font=("Segoe UI", 10),
-                                       bg=Theme.BG_CARD, fg=Theme.ACCENT_ALERT)
-        self.overtime_label.pack(pady=(0, 5))
+        # 会话进度点 (Canvas 小圆点)
+        self.dots_canvas = tk.Canvas(inner, width=10, height=14, bg=T.card,
+                                     highlightthickness=0, bd=0)
+        self.dots_canvas.pack(pady=(2, 2))
+        self._reg(self.dots_canvas, on_card=True)
 
-        self.progress = ttk.Progressbar(card, length=340, mode="determinate",
-                                        style="Custom.Horizontal.TProgressbar")
-        self.progress.pack(pady=(5, 10))
+        # 控制行: 回退 | 主按钮 | 跳过 | 停止
+        ctl = tk.Frame(inner, bg=T.card)
+        ctl.pack(pady=(4, 16))
+        self._reg(ctl, on_card=True)
 
-        self.start_btn = tk.Button(card, text="开始专注", font=("Segoe UI", 14, "bold"),
-                                   bg=Theme.ACCENT, fg="white", bd=0, width=16, height=2,
-                                   cursor="hand2", command=self._toggle_start)
-        self.start_btn.pack(pady=(0, 8))
+        self.rewind_btn = IconButton(ctl, "rewind", command=self._rewind, size=36,
+                                     icon_size=17, fg=T.subtle,
+                                     hover_bg=T.btn_active, hover_fg=T.fg)
+        self.rewind_btn.pack(side="left", padx=(0, 12), pady=18)
 
-        btn_row = tk.Frame(card, bg=Theme.BG_CARD)
-        btn_row.pack(pady=(0, 10))
+        btn_size = 72
+        self._main_btn_size = btn_size
+        self._main_btn_canvas = tk.Canvas(ctl, width=btn_size, height=btn_size,
+                                          bg=T.card, highlightthickness=0, bd=0,
+                                          cursor="hand2")
+        self._main_btn_canvas.pack(side="left")
+        self._reg(self._main_btn_canvas, on_card=True)
+        self._main_btn_icon = "play"
+        self._main_btn_canvas.bind("<Button-1>", lambda e: self._toggle_start())
+        self._main_btn_canvas.bind("<Enter>", lambda e: self._draw_main_btn(hover=True))
+        self._main_btn_canvas.bind("<Leave>", lambda e: self._draw_main_btn(hover=False))
 
-        self.skip_btn = tk.Button(btn_row, text="⏭ 跳过", font=("Segoe UI", 10),
-                                  bg=Theme.BG_INPUT, fg=Theme.TEXT, bd=0, width=8, height=1,
-                                  cursor="hand2", command=self._skip, state="disabled")
-        self.skip_btn.pack(side="left", padx=5)
+        self.skip_btn = IconButton(ctl, "skip", command=self._skip, size=36,
+                                   icon_size=17, fg=T.subtle,
+                                   hover_bg=T.btn_active, hover_fg=T.fg)
+        self.skip_btn.pack(side="left", padx=(12, 0), pady=18)
 
-        self.stop_btn = tk.Button(btn_row, text="⏹ 停止", font=("Segoe UI", 10),
-                                  bg=Theme.BG_INPUT, fg=Theme.TEXT, bd=0, width=8, height=1,
-                                  cursor="hand2", command=self._stop, state="disabled")
-        self.stop_btn.pack(side="left", padx=5)
+        self.stop_btn = IconButton(ctl, "stop", command=self._stop, size=36,
+                                   icon_size=17, fg=T.subtle,
+                                   hover_bg=T.btn_active, hover_fg=T.fg)
+        self.stop_btn.pack(side="left", padx=(12, 0), pady=18)
+        self._card_icon_btns = [self.rewind_btn, self.skip_btn, self.stop_btn]
 
-        # ── 环境音 + 迷你模式 ──
-        tool_row = tk.Frame(self.root, bg=Theme.BG)
-        tool_row.pack(fill="x", padx=20, pady=(0, 5))
+    # ---- 计划 chips ----
+    def _build_plan_chips(self):
+        T = Theme
+        row = tk.Frame(self.root, bg=T.bg)
+        row.pack(fill="x", padx=20, pady=(0, 8))
+        self._reg(row)
+        self._chips_row = row
+        self._rebuild_plan_chips()
 
-        tk.Label(tool_row, text="🔊 环境音:", font=("Segoe UI", 9),
-                 bg=Theme.BG, fg=Theme.TEXT_DIM).pack(side="left")
+    def _rebuild_plan_chips(self):
+        """重建计划 chips (计划在设置里增删后调用)"""
+        for w in self._chips_row.winfo_children():
+            w.destroy()
+        self._chips.clear()
+        T = Theme
+        for p in self.config.plans:
+            name = p["name"]
+            chip = RoundedButton(self._chips_row, text=name, font=(FONT, 9),
+                                 bg=T.card, fg=T.fg, hover=T.btn_active,
+                                 outline=T.card_border, radius=12,
+                                 padx=12, pady=5,
+                                 command=lambda n=name: self._on_plan_chip(n))
+            chip.pack(side="left", padx=(0, 6))
+            self._chips[name] = chip
+        self._refresh_plan_chips()
+
+    def _refresh_plan_chips(self):
+        """按当前配置高亮匹配的计划 chip"""
+        T = Theme
+        active = self._match_active_plan()
+        for name, chip in self._chips.items():
+            if name == active:
+                chip.set_colors(bg=T.accent_tint, fg=T.accent,
+                                hover=T.accent_tint, outline=T.accent)
+            else:
+                chip.set_colors(bg=T.card, fg=T.fg, hover=T.btn_active,
+                                outline=T.card_border)
+
+    def _match_active_plan(self):
+        keys = ("focus_time", "short_rest", "long_rest",
+                "long_rest_interval", "total_cycles")
+        for p in self.config.plans:
+            if all(self.config.get(k) == p.get(k) for k in keys):
+                return p["name"]
+        return None
+
+    def _on_plan_chip(self, name):
+        plan = self.config.get_plan(name)
+        if plan:
+            self._apply_plan_to_config(plan)
+            self._refresh_plan_chips()
+            if not self.engine.is_running:
+                self._update_display_idle()
+
+    # ---- 底部统计栏 ----
+    def _build_stats_bar(self):
+        T = Theme
+        bar = RoundedFrame(self.root, bg=T.card, outline=T.card_border, radius=14,
+                           padx=2, pady=2)
+        bar.pack(fill="x", padx=20, pady=(0, 14))
+        self.stats_bar = bar
+        inner = bar.inner
+
+        # 左侧: 火焰 + 连续打卡 | 今日统计 (点击打开统计窗口)
+        left = tk.Frame(inner, bg=T.card, cursor="hand2")
+        left.pack(side="left", padx=(12, 0), pady=8)
+        self._reg(left, on_card=True)
+
+        self._flame_icon = self._static_icon(left, "flame", 20, T.pomo)
+        self._flame_icon.pack(side="left")
+
+        self.stat_streak = tk.Label(left, text="", font=(FONT, 10, "bold"),
+                                    bg=T.card, fg=T.fg, cursor="hand2")
+        self.stat_streak.pack(side="left", padx=(4, 10))
+        self._reg(self.stat_streak, "fg", on_card=True)
+
+        self.stat_today = tk.Label(left, text="", font=(FONT, 9),
+                                   bg=T.card, fg=T.subtle, cursor="hand2")
+        self.stat_today.pack(side="left")
+        self._reg(self.stat_today, "subtle", on_card=True)
+
+        for w in (left, self._flame_icon, self.stat_streak, self.stat_today):
+            w.bind("<Button-1>", lambda e: self._open_stats())
+
+        # 右侧: 环境音下拉
+        music_icon = self._static_icon(inner, "music", 20, T.subtle)
+        music_icon.pack(side="left", padx=(0, 2))
+        self._music_icon = music_icon
 
         ambient_choices = ["关闭"] + [name for _, name in list_ambient_sounds()]
-        self.ambient_var = tk.StringVar(value="关闭")
-        ttk.OptionMenu(tool_row, self.ambient_var, "关闭", *ambient_choices,
-                       command=self._on_ambient_change).pack(side="left", padx=(5, 10))
+        self.ambient_dropdown = DropdownButton(
+            inner, ambient_choices, current="关闭",
+            command=self._on_ambient_change, theme=Theme, font=(FONT, 9))
+        self.ambient_dropdown.pack(side="right", padx=(0, 10), pady=6)
 
-        tk.Button(tool_row, text="📌 迷你模式", font=("Segoe UI", 9),
-                  bg=Theme.BG_CARD, fg=Theme.TEXT, bd=0, padx=8, pady=2,
-                  cursor="hand2", command=self._enter_mini_mode).pack(side="right")
-
-        # ── 快捷预设 ──
-        preset_frame = tk.Frame(self.root, bg=Theme.BG)
-        preset_frame.pack(fill="x", padx=20, pady=(0, 5))
-
-        tk.Label(preset_frame, text="快捷计划:", font=("Segoe UI", 9),
-                 bg=Theme.BG, fg=Theme.TEXT_DIM).pack(side="left")
-
-        plan_names = [p["name"] for p in self.config.plans]
-        self.preset_var = tk.StringVar(value=plan_names[0] if plan_names else "")
-        if plan_names:
-            ttk.OptionMenu(preset_frame, self.preset_var, plan_names[0],
-                           *plan_names, command=self._on_preset_select).pack(side="left", padx=(8, 0))
-
-        # ── 今日统计 ──
-        self._build_stats_bar()
-
-        tk.Label(self.root, text="保持专注，让时间为你所用 ⏳",
-                 font=("Segoe UI", 9), bg=Theme.BG, fg=Theme.TEXT_DIM).pack(side="bottom", pady=(0, 8))
-
-        self._setup_styles()
-
-    def _build_stats_bar(self):
-        stats_frame = tk.Frame(self.root, bg=Theme.BG_CARD, relief="flat")
-        stats_frame.pack(fill="x", padx=20, pady=(5, 10))
-
-        tk.Label(stats_frame, text="今日统计", font=("Segoe UI", 11, "bold"),
-                 bg=Theme.BG_CARD, fg=Theme.TEXT).pack(pady=(8, 5))
-
-        summary = self.stats.get_today_summary()
-        row = tk.Frame(stats_frame, bg=Theme.BG_CARD)
-        row.pack(pady=(0, 10))
-
-        self.stat_focus_count = tk.Label(row, text=str(summary["focus_count"]),
-                                         font=("Segoe UI", 20, "bold"), bg=Theme.BG_CARD, fg=Theme.ACCENT)
-        self.stat_focus_count.grid(row=0, column=0, padx=25)
-        tk.Label(row, text="专注轮次", font=("Segoe UI", 8),
-                 bg=Theme.BG_CARD, fg=Theme.TEXT_DIM).grid(row=1, column=0, padx=25)
-
-        self.stat_focus_min = tk.Label(row, text=str(summary["focus_minutes"]),
-                                       font=("Segoe UI", 20, "bold"), bg=Theme.BG_CARD, fg=Theme.GREEN)
-        self.stat_focus_min.grid(row=0, column=1, padx=25)
-        tk.Label(row, text="专注分钟", font=("Segoe UI", 8),
-                 bg=Theme.BG_CARD, fg=Theme.TEXT_DIM).grid(row=1, column=1, padx=25)
-
-        self.stat_streak = tk.Label(row, text=f'🔥{self.stats.get_streak()}',
-                                    font=("Segoe UI", 20, "bold"), bg=Theme.BG_CARD, fg=Theme.ACCENT_PAUSE)
-        self.stat_streak.grid(row=0, column=2, padx=25)
-        tk.Label(row, text="连续打卡", font=("Segoe UI", 8),
-                 bg=Theme.BG_CARD, fg=Theme.TEXT_DIM).grid(row=1, column=2, padx=25)
+        self._refresh_stats()
 
     def _setup_styles(self):
+        T = Theme
         style = ttk.Style()
         style.theme_use("clam")
-        style.configure("Custom.Horizontal.TProgressbar", thickness=8,
-                        troughcolor=Theme.PROGRESS_BG, background=Theme.ACCENT,
-                        bordercolor=Theme.BG_CARD, lightcolor=Theme.ACCENT, darkcolor=Theme.ACCENT)
-        style.configure("TMenubutton", background=Theme.BG_INPUT, foreground=Theme.TEXT,
-                        bordercolor=Theme.BG_INPUT, arrowcolor=Theme.TEXT)
-        style.configure("Treeview", background=Theme.BG_CARD, foreground=Theme.TEXT,
-                        fieldbackground=Theme.BG_CARD, borderwidth=0)
-        style.configure("Treeview.Heading", background=Theme.BG_INPUT,
-                        foreground=Theme.TEXT, borderwidth=0)
-        style.map("Treeview", background=[("selected", Theme.ACCENT)])
+        style.configure("Custom.Horizontal.TProgressbar", thickness=6,
+                        troughcolor=T.grid, background=T.accent,
+                        bordercolor=T.card, lightcolor=T.accent, darkcolor=T.accent)
+        style.configure("Treeview", background=T.card, foreground=T.fg,
+                        fieldbackground=T.card, borderwidth=0)
+        style.configure("Treeview.Heading", background=T.btn,
+                        foreground=T.fg, borderwidth=0)
+        style.map("Treeview", background=[("selected", T.accent)])
+
+    # ─────────── 主题切换 ───────────
+    def _toggle_theme(self):
+        dark = not self.config.get("dark_theme", False)
+        self.config.set("dark_theme", dark)
+        set_theme(dark)
+        self._refresh_theme()
+        # 已打开的设置/统计窗口同步刷新表格颜色
+        sw_obj = getattr(self, "settings_win", None)
+        if sw_obj and sw_obj.win.winfo_exists():
+            sw_obj.refresh_theme()
+        stat_ref = getattr(self, "stats_win_ref", None)
+        if stat_ref and stat_ref.winfo_exists():
+            sv = getattr(stat_ref, "_stats_view", None)
+            if sv:
+                sv.refresh_theme()
+
+    def _refresh_theme(self):
+        """显式原地换肤: 重设所有已注册控件颜色并重绘自绘组件"""
+        T = Theme
+        self.root.configure(bg=T.bg)
+        for w, role in self._page_items:
+            try:
+                w.configure(bg=T.bg)
+                if role:
+                    w.configure(fg=getattr(T, role))
+            except tk.TclError:
+                pass
+        for w, role in self._card_items:
+            try:
+                w.configure(bg=T.card)
+                if role:
+                    w.configure(fg=getattr(T, role))
+            except tk.TclError:
+                pass
+
+        # 圆角卡片
+        for rf in (self.task_frame, self.card, self.stats_bar):
+            rf.set_colors(bg=T.card, outline=T.card_border, container_bg=T.bg)
+
+        # 图标按钮
+        for b in self._header_icon_btns:
+            b.set_colors(fg=T.subtle, hover_bg=T.btn_active, hover_fg=T.fg,
+                         container_bg=T.bg)
+        for b in self._card_icon_btns:
+            b.set_colors(fg=T.subtle, hover_bg=T.btn_active, hover_fg=T.fg,
+                         container_bg=T.card)
+        self.theme_btn.set_icon("sun" if T.name == "dark" else "moon")
+
+        # 静态图标重绘
+        self._logo_dot.itemconfig(1, fill=T.accent)
+        self._redraw_static_icon(self._task_icon, "edit", T.subtle)
+        self._redraw_static_icon(self._flame_icon, "flame", T.pomo)
+        self._redraw_static_icon(self._music_icon, "music", T.subtle)
+
+        # 任务输入框
+        self.task_entry.configure(bg=T.card, insertbackground=T.fg)
+        cur = self.task_var.get()
+        if cur == self._TASK_PLACEHOLDER:
+            self.task_entry.configure(fg=T.subtle)
+        else:
+            self.task_entry.configure(fg=T.fg)
+
+        # 下拉
+        self.ambient_dropdown.set_colors(bg=T.btn, fg=T.fg, hover=T.btn_active,
+                                         border=T.card_border, container_bg=T.card)
+
+        # chips / ttk 样式
+        self._refresh_plan_chips()
+        self._setup_styles()
+
+        # 重绘计时区
+        if self.engine.phase == Phase.IDLE:
+            self._update_display_idle()
+        else:
+            self._update_phase_display(self.engine.phase, self.engine.cycle,
+                                       self.engine.total_cycles)
+            self._draw_ring(self.engine.get_progress(),
+                            self._ring_color(self.engine.phase))
+            self._draw_main_btn()
+
+    @staticmethod
+    def _redraw_static_icon(canvas, name, color):
+        canvas.delete("all")
+        canvas.configure(bg=canvas.master["bg"])
+        s = canvas.winfo_reqwidth() or int(canvas.cget("width"))
+        draw_icon(canvas, name, s / 2, s / 2, s * 0.62, color,
+                  bg=canvas.cget("bg"))
 
     # ─────────── 任务输入框占位符 ───────────
-    _TASK_PLACEHOLDER = "今天要做什么？（用 # 添加标签，如：写报告 #工作）"
+    _TASK_PLACEHOLDER = "今天要做什么？用 # 加标签"
 
     def _set_task_placeholder(self):
         self.task_entry.insert(0, self._TASK_PLACEHOLDER)
-        self.task_entry.config(fg=Theme.TEXT_DIM)
+        self.task_entry.config(fg=Theme.subtle)
 
+    # ─────────── 阶段 pill ───────────
+    def _set_phase_pill(self, text, color=None, tint=None):
+        """绘制圆角阶段标签: 淡底 + 阶段色文字"""
+        T = Theme
+        c = self._pill_canvas
+        c.delete("all")
+        if not text:
+            c.configure(width=1)
+            return
+        import tkinter.font as tkfont
+        f = tkfont.Font(font=(FONT, 9, "bold"))
+        w = f.measure(text) + 26
+        c.configure(width=w, height=24)
+        bg = tint if tint else T.btn
+        fg = color if color else T.subtle
+        round_rect(c, 1, 1, w - 1, 23, 11, fill=bg, outline="")
+        c.create_text(w / 2, 12, text=text, font=(FONT, 9, "bold"), fill=fg)
+
+    # ─────────── 圆环进度条 ───────────
+    def _draw_ring(self, progress=0.0, color=None, show_arc=True):
+        """绘制圆环: 背景轨道 + 渐变弧 + 发光端点 (从顶部顺时针消耗)"""
+        T = Theme
+        c = self._ring_canvas
+        c.delete("ring")   # 只清弧层, 中心文本保留
+        size = self._ring_size
+        cx = cy = size // 2
+        radius = size // 2 - 24
+        width = 12
+
+        # 中心文本只创建一次（后续 itemconfig 原地更新, 不被重画抹掉）
+        if not getattr(self, "_time_text", None) or not c.find_withtag("center"):
+            self._time_text = c.create_text(cx, cy - 12, text="25:00",
+                                            font=("Consolas", 40, "bold"),
+                                            fill=T.fg, tags=("center",))
+            self._endtime_text = c.create_text(cx, cy + 40, text="",
+                                               font=(FONT, 9), fill=T.subtle,
+                                               tags=("center",))
+            self._overtime_text = c.create_text(cx, cy + 62, text="",
+                                                font=(FONT, 9, "bold"), fill=T.warn,
+                                                tags=("center",))
+
+        # 背景轨道
+        c.create_oval(cx - radius, cy - radius, cx + radius, cy + radius,
+                      outline=T.grid, width=width, tags=("ring",))
+
+        remaining_ratio = max(0.0, min(1.0, 1.0 - progress))
+        col = color or T.accent
+        if show_arc and remaining_ratio > 0.004:
+            # 渐变弧: 分段插值, 从弧尾(暗)到顶部(亮)
+            segs = 24
+            extent_total = remaining_ratio * 360
+            seg_extent = extent_total / segs
+            for i in range(segs):
+                t = i / (segs - 1)
+                seg_color = mix(col, lighten(col, 0.45), t)
+                c.create_arc(cx - radius, cy - radius,
+                             cx + radius, cy + radius,
+                             start=90 - i * seg_extent,
+                             extent=-(seg_extent + 1.5),
+                             style="arc", outline=seg_color, width=width,
+                             tags=("ring",))
+            # 发光端点 (消耗边界)
+            import math as _m
+            end_angle = _m.radians(90 - extent_total)
+            ex = cx + radius * _m.cos(end_angle)
+            ey = cy - radius * _m.sin(end_angle)
+            dot_r = width // 2 + 1
+            c.create_oval(ex - dot_r - 3, ey - dot_r - 3,
+                          ex + dot_r + 3, ey + dot_r + 3,
+                          fill=mix(col, T.card, 0.55), outline="", tags=("ring",))
+            c.create_oval(ex - dot_r, ey - dot_r,
+                          ex + dot_r, ey + dot_r,
+                          fill=lighten(col, 0.2), outline="", tags=("ring",))
+
+    def _ring_color(self, phase):
+        T = Theme
+        if phase == Phase.FOCUS:
+            return T.pomo
+        if phase in (Phase.SHORT_REST, Phase.LONG_REST):
+            return T.brk
+        if phase == Phase.PAUSED:
+            return T.PAUSE
+        if phase == Phase.ALERTING:
+            return T.warn
+        return T.grid
+
+    # ─────────── 圆形主按钮 ───────────
+    def _draw_main_btn(self, hover=False):
+        T = Theme
+        c = self._main_btn_canvas
+        if not c.winfo_exists():
+            return
+        c.delete("all")
+        s = self._main_btn_size
+        cx, cy = s // 2, s // 2
+        r = s // 2 - 3
+        phase = self.engine.phase
+        base = T.brk if phase in (Phase.SHORT_REST, Phase.LONG_REST) else T.pomo
+        if hover:
+            # 光环
+            for i, alpha in enumerate((0.10, 0.18, 0.28)):
+                gr = r + 6 - i * 2
+                c.create_oval(cx - gr, cy - gr, cx + gr, cy + gr,
+                              fill=mix(T.card, lighten(base, 0.35), alpha + 0.25),
+                              outline="")
+        # 底部暗边 + 主体 + 高光
+        c.create_oval(cx - r, cy - r + 3, cx + r, cy + r + 3,
+                      fill=darken(base, 0.35), outline="")
+        c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=base, outline="")
+        c.create_oval(cx - r * 0.45, cy - r * 0.75,
+                      cx + r * 0.45, cy - r * 0.15,
+                      fill=mix(base, "#ffffff", 0.22), outline="")
+        draw_icon(c, self._main_btn_icon, cx, cy, 26, "#ffffff", wd=3.2, bg=base)
+
+    # ─────────── 会话进度点 ───────────
+    def _draw_dots(self, current):
+        T = Theme
+        self._last_dots = current
+        c = self.dots_canvas
+        c.delete("all")
+        total = min(self.config.get("total_cycles", 8), 16)
+        d, gap, big = 8, 6, 11
+        w = total * d + (total - 1) * gap + 4
+        c.configure(width=w, height=16)
+        cy = 8
+        running = self.engine.is_running or self.engine.is_paused
+        for i in range(total):
+            x = 2 + i * (d + gap)
+            if i == current and running:
+                # 当前轮: 大点 + 光环
+                r = big / 2
+                ccx = x + d / 2
+                c.create_oval(ccx - r - 2, cy - r - 2, ccx + r + 2, cy + r + 2,
+                              fill=mix(T.pomo, T.card, 0.7), outline="")
+                c.create_oval(ccx - r, cy - r, ccx + r, cy + r,
+                              fill=T.pomo, outline="")
+            elif i < current:
+                c.create_oval(x, cy - d / 2, x + d, cy + d / 2,
+                              fill=T.pomo, outline="")
+            else:
+                c.create_oval(x, cy - d / 2, x + d, cy + d / 2,
+                              fill=T.grid, outline="")
+
+    # ─────────── 任务输入框事件 ───────────
     def _on_task_focus_in(self, event):
         if self.task_var.get() == self._TASK_PLACEHOLDER:
             self.task_entry.delete(0, "end")
-            self.task_entry.config(fg=Theme.TEXT)
+            self.task_entry.config(fg=Theme.fg)
 
     def _on_task_focus_out(self, event):
         if not self.task_var.get().strip():
@@ -269,6 +627,27 @@ class StudyOnTimeApp:
             if tag:
                 tags.append(tag)
         return task_name, tags
+
+    # ─────────── 快捷键 ───────────
+    def _bind_hotkeys(self):
+        for key in ("<space>", "s", "S", "k", "K", "m", "M", "t", "T"):
+            self.root.bind(key, self._on_hotkey)
+
+    def _on_hotkey(self, e):
+        # 输入框聚焦时不拦截
+        if self.root.focus_get() is self.task_entry:
+            return
+        k = e.keysym.lower()
+        if k == "space":
+            self._toggle_start()
+        elif k == "s":
+            self._stop()
+        elif k == "k":
+            self._skip()
+        elif k == "m":
+            self._enter_mini_mode()
+        elif k == "t":
+            self._toggle_theme()
 
     # ─────────── 计时引擎回调 ───────────
     def _on_tick(self, remaining, total, phase):
@@ -296,7 +675,7 @@ class StudyOnTimeApp:
             self.notifier.notify_focus_end(cycle + 1, total_cycles)
             # 停止环境音
             self.ambient.stop()
-            self._show_alert_popup("专注结束！", self._focus_end_msg(cycle + 1, total_cycles),
+            self._show_alert_popup("专注结束", self._focus_end_msg(cycle + 1, total_cycles),
                                    "focus", next_phase)
         else:
             rest_min = self.config.get("long_rest", 15) if finished_phase == Phase.LONG_REST else self.config.get("short_rest", 5)
@@ -304,14 +683,14 @@ class StudyOnTimeApp:
             self._refresh_stats()
             next_cycle = cycle + 1
             self.notifier.notify_rest_end(cycle, total_cycles)
-            self._show_alert_popup("休息结束！", self._rest_end_msg(next_cycle, total_cycles),
+            self._show_alert_popup("休息结束", self._rest_end_msg(next_cycle, total_cycles),
                                    "rest", next_phase)
 
     def _focus_end_msg(self, cycle, total):
-        return f"第 {cycle}/{total} 轮专注完成！\n该休息了，站起来活动一下"
+        return f"第 {cycle}/{total} 轮专注完成\n该休息了，站起来活动一下"
 
     def _rest_end_msg(self, next_cycle, total):
-        return f"休息结束！\n准备开始第 {next_cycle}/{total} 轮专注"
+        return f"休息结束\n准备开始第 {next_cycle}/{total} 轮专注"
 
     # ─────────── 提醒弹窗 ───────────
     def _show_alert_popup(self, title, message, alert_type, next_phase=None):
@@ -320,49 +699,61 @@ class StudyOnTimeApp:
         if self.alert_popup and self.alert_popup.winfo_exists():
             self.alert_popup.destroy()
 
+        T = Theme
         popup = tk.Toplevel(self.root)
         popup.title("提醒")
-        popup.configure(bg=Theme.BG)
-        popup.geometry("420x320")
+        popup.configure(bg=T.bg)
+        popup.geometry("400x180")
         popup.attributes("-topmost", True)
-        popup.overrideredirect(False)
+        # 不设置 transient：主窗最小化（迷你模式）时 transient 弹窗会被连带隐藏
+        popup.resizable(False, False)
 
         popup.update_idletasks()
         sw, sh = popup.winfo_screenwidth(), popup.winfo_screenheight()
-        popup.geometry(f"+{(sw - 420) // 2}+{(sh - 320) // 2}")
+        popup.geometry(f"+{(sw - 400) // 2}+{(sh - 180) // 2}")
+        try:
+            apply_rounded(popup, radius=14)
+        except Exception:
+            pass
 
-        color = Theme.ACCENT_ALERT if alert_type == "focus" else Theme.ACCENT_REST
-        icon = "🎯" if alert_type == "focus" else "☕"
+        card = RoundedFrame(popup, bg=T.card, outline=T.card_border, radius=16)
+        card.pack(fill="both", expand=True, padx=12, pady=12)
+        inner = card.inner
 
-        tk.Label(popup, text=f"{icon} {title}", font=("Segoe UI", 16, "bold"),
-                 bg=Theme.BG, fg=color).pack(pady=(25, 10))
-        tk.Label(popup, text=message, font=("Segoe UI", 11),
-                 bg=Theme.BG, fg=Theme.TEXT, wraplength=380, justify="center").pack(pady=(0, 15))
+        head = tk.Frame(inner, bg=T.card)
+        head.pack(fill="x", padx=16, pady=(12, 0))
 
-        btn_row = tk.Frame(popup, bg=Theme.BG)
-        btn_row.pack(pady=(0, 20))
+        color = T.warn if alert_type == "focus" else T.brk
+        icon = "coffee" if alert_type == "focus" else "target"
+        ic = self._static_icon(head, icon, 26, color)
+        ic.pack(side="left")
+        tk.Label(head, text=title, font=(FONT, 14, "bold"),
+                 bg=T.card, fg=T.fg).pack(side="left", padx=(8, 0))
+        IconButton(head, "close", command=self._on_alert_close, size=36,
+                   icon_size=16, fg=T.subtle, hover_bg=T.btn_active,
+                   hover_fg=T.fg).pack(side="right", padx=(6, 0))
+
+        tk.Label(inner, text=message, font=(FONT, 10),
+                 bg=T.card, fg=T.subtle, justify="center").pack(pady=(8, 12))
+
+        btn_row = tk.Frame(inner, bg=T.card)
+        btn_row.pack(pady=(0, 12))
 
         if alert_type == "focus":
-            btn1_text = "☕ 开始休息"
-            btn1_color = Theme.ACCENT_REST
+            btn1_text, btn1_color = "开始休息", T.brk
         else:
-            btn1_text = "🎯 开始专注"
-            btn1_color = Theme.ACCENT_FOCUS
+            btn1_text, btn1_color = "开始专注", T.pomo
 
-        tk.Button(btn_row, text=btn1_text, font=("Segoe UI", 11, "bold"),
-                  bg=btn1_color, fg="white", bd=0, width=12, height=1, cursor="hand2",
-                  command=self._on_alert_confirm).pack(side="left", padx=5)
-
-        tk.Button(btn_row, text="🔇 停止铃声", font=("Segoe UI", 10),
-                  bg=Theme.BG_INPUT, fg=Theme.TEXT, bd=0, width=10, height=1, cursor="hand2",
-                  command=self._on_alert_stop_sound).pack(side="left", padx=5)
-
-        tk.Button(btn_row, text="✕ 关闭", font=("Segoe UI", 10),
-                  bg=Theme.BG_INPUT, fg=Theme.TEXT_DIM, bd=0, width=8, height=1, cursor="hand2",
-                  command=self._on_alert_close).pack(side="left", padx=5)
+        RoundedButton(btn_row, text=btn1_text, font=(FONT, 10, "bold"),
+                      bg=btn1_color, fg="#ffffff", hover=lighten(btn1_color, 0.12),
+                      radius=10, padx=18, pady=8,
+                      command=self._on_alert_confirm).pack(side="left", padx=4)
+        RoundedButton(btn_row, text="停止铃声", font=(FONT, 10),
+                      bg=T.btn, fg=T.fg, hover=T.btn_active,
+                      radius=10, padx=14, pady=8,
+                      command=self._on_alert_stop_sound).pack(side="left", padx=4)
 
         self.alert_popup = popup
-        self.visual.shake_window(popup)
 
     def _on_alert_confirm(self):
         self.notifier.stop_alert()
@@ -382,28 +773,29 @@ class StudyOnTimeApp:
 
     # ─────────── 显示更新 ───────────
     def _update_timer(self, remaining, total, phase):
+        T = Theme
+        color = self._ring_color(phase)
+        mm = remaining // 60
+        ss = remaining % 60
         if phase == Phase.ALERTING:
-            mm = remaining // 60
-            ss = remaining % 60
-            self.time_label.config(text=f"+{mm:02d}:{ss:02d}", fg=Theme.ACCENT_ALERT)
-            self.overtime_label.config(text="⏰ 已超时，请确认")
-            self.progress["value"] = 100
-            self.endtime_label.config(text="")
+            self._ring_canvas.itemconfig(self._time_text,
+                                         text=f"+{mm:02d}:{ss:02d}", fill=T.warn)
+            self._ring_canvas.itemconfig(self._overtime_text, text="已超时，请确认")
+            self._draw_ring(1.0, T.warn)
+            self._ring_canvas.itemconfig(self._endtime_text, text="")
         else:
-            mm = remaining // 60
-            ss = remaining % 60
-            self.time_label.config(text=f"{mm:02d}:{ss:02d}")
-            self.overtime_label.config(text="")
-            if total > 0:
-                self.progress["value"] = (1 - remaining / total) * 100
-            else:
-                self.progress["value"] = 0
-            # 更新结束时间提示
+            self._ring_canvas.itemconfig(self._time_text,
+                                         text=f"{mm:02d}:{ss:02d}", fill=color)
+            self._ring_canvas.itemconfig(self._overtime_text, text="")
+            progress = (1 - remaining / total) if total > 0 else 0.0
+            self._draw_ring(progress, color)
+            # 结束时间提示
             end_dt = self.engine.end_time_dt
             if end_dt and phase in (Phase.FOCUS, Phase.SHORT_REST, Phase.LONG_REST):
-                self.endtime_label.config(text=f"预计 {end_dt.strftime('%H:%M')} 结束")
+                self._ring_canvas.itemconfig(
+                    self._endtime_text, text=f"预计 {end_dt.strftime('%H:%M')} 结束")
             else:
-                self.endtime_label.config(text="")
+                self._ring_canvas.itemconfig(self._endtime_text, text="")
 
         # 同步迷你模式
         self.mini.update_display(remaining, phase)
@@ -413,61 +805,73 @@ class StudyOnTimeApp:
             self.tray.update_tooltip(f"{self.engine.get_phase_label()} {mm:02d}:{ss:02d}")
 
     def _update_phase_display(self, phase, cycle, total_cycles):
+        T = Theme
         if phase == Phase.FOCUS:
-            self.phase_label.config(text="专注中", fg=Theme.ACCENT_FOCUS)
+            self._set_phase_pill("专注中", T.pomo, T.focus_tint)
             self.cycle_label.config(text=f"第 {cycle} / {total_cycles} 轮")
-            self.time_label.config(fg=Theme.TEXT_BRIGHT)
-            self.start_btn.config(text="⏸ 暂停", bg=Theme.ACCENT_PAUSE, state="normal")
+            self._main_btn_icon = "pause"
+            self._draw_main_btn()
             self.skip_btn.config(state="normal")
             self.stop_btn.config(state="normal")
-            self._update_progress_color(Theme.ACCENT_FOCUS)
+            self.rewind_btn.config(state="normal")
+            self._draw_dots(cycle - 1)
             # 专注开始 → 播放环境音
             self._start_ambient_if_set()
 
         elif phase in (Phase.SHORT_REST, Phase.LONG_REST):
             label = "短休息" if phase == Phase.SHORT_REST else "长休息"
-            self.phase_label.config(text=label, fg=Theme.ACCENT_REST)
+            self._set_phase_pill(label, T.brk, T.rest_tint)
             self.cycle_label.config(text=f"已完成 {cycle} / {total_cycles} 轮")
-            self.start_btn.config(text="▶ 继续", bg=Theme.ACCENT_REST, state="normal")
+            self._main_btn_icon = "pause"
+            self._draw_main_btn()
             self.skip_btn.config(state="normal")
             self.stop_btn.config(state="normal")
-            self._update_progress_color(Theme.ACCENT_REST)
+            self.rewind_btn.config(state="normal")
+            self._draw_dots(cycle)
             # 休息开始 → 停止环境音
             self.ambient.stop()
 
         elif phase == Phase.PAUSED:
-            self.phase_label.config(text="已暂停", fg=Theme.ACCENT_PAUSE)
-            self.start_btn.config(text="▶ 继续", bg=Theme.ACCENT, state="normal")
+            self._set_phase_pill("已暂停", T.PAUSE, T.warn_tint)
+            self._main_btn_icon = "play"
+            self._draw_main_btn()
             self.skip_btn.config(state="disabled")
             self.stop_btn.config(state="normal")
+            self.rewind_btn.config(state="disabled")
             self.ambient.stop()
 
         elif phase == Phase.ALERTING:
-            self.phase_label.config(text="⏰ 时间到", fg=Theme.ACCENT_ALERT)
-            self.start_btn.config(text="立即继续", bg=Theme.ACCENT_ALERT, state="normal")
+            self._set_phase_pill("时间到", T.warn, T.warn_tint)
+            self._main_btn_icon = "play"
+            self._draw_main_btn()
             self.skip_btn.config(state="normal")
             self.stop_btn.config(state="normal")
+            self.rewind_btn.config(state="disabled")
 
         elif phase == Phase.IDLE:
             self._update_display_idle()
 
     def _update_display_idle(self):
+        T = Theme
         focus_min = self.config.get("focus_time", 25)
-        self.time_label.config(text=f"{focus_min:02d}:00", fg=Theme.TEXT_BRIGHT)
-        self.phase_label.config(text="准备开始", fg=Theme.TEXT_DIM)
+        # 空闲: 只画轨道, 不画弧 (避免误读为"已完成")
+        self._draw_ring(0.0, show_arc=False)
+        self._ring_canvas.itemconfig(self._time_text,
+                                     text=f"{focus_min:02d}:00", fill=T.fg)
+        self._set_phase_pill("准备开始")
         self.cycle_label.config(text="")
-        self.endtime_label.config(text="")
-        self.overtime_label.config(text="")
-        self.progress["value"] = 0
-        self.start_btn.config(text="开始专注", bg=Theme.ACCENT, state="normal")
+        self._ring_canvas.itemconfig(self._endtime_text, text="")
+        self._ring_canvas.itemconfig(self._overtime_text, text="")
+        self._main_btn_icon = "play"
+        self._draw_main_btn()
         self.skip_btn.config(state="disabled")
         self.stop_btn.config(state="disabled")
-        self._update_progress_color(Theme.ACCENT)
+        self.rewind_btn.config(state="disabled")
+        self._draw_dots(0)
 
-    def _update_progress_color(self, color):
-        style = ttk.Style()
-        style.configure("Custom.Horizontal.TProgressbar",
-                        background=color, lightcolor=color, darkcolor=color)
+    def _rewind(self):
+        """回退 1 分钟"""
+        self.engine.rewind(60)
 
     # ─────────── 环境音 ───────────
     def _on_ambient_change(self, selection):
@@ -479,13 +883,11 @@ class StudyOnTimeApp:
                 if name == selection:
                     if self.engine.phase == Phase.FOCUS:
                         self.ambient.play(key)
-                    else:
-                        # 非专注时只记住选择，专注开始时自动播放
-                        pass
+                    # 非专注时只记住选择，专注开始时自动播放
                     break
 
     def _start_ambient_if_set(self):
-        selection = self.ambient_var.get()
+        selection = self.ambient_dropdown.get()
         if selection and selection != "关闭":
             for key, name in list_ambient_sounds():
                 if name == selection:
@@ -539,9 +941,11 @@ class StudyOnTimeApp:
             self.engine.stop()
 
     def _on_preset_select(self, selection):
+        """兼容旧接口: 下拉选择计划 (现由 chips 取代)"""
         plan = self.config.get_plan(selection)
         if plan:
             self._apply_plan_to_config(plan)
+            self._refresh_plan_chips()
             if not self.engine.is_running:
                 self._update_display_idle()
 
@@ -556,9 +960,10 @@ class StudyOnTimeApp:
     # ─────────── 统计 ───────────
     def _refresh_stats(self):
         summary = self.stats.get_today_summary()
-        self.stat_focus_count.config(text=str(summary["focus_count"]))
-        self.stat_focus_min.config(text=str(summary["focus_minutes"]))
-        self.stat_streak.config(text=f'🔥{self.stats.get_streak()}')
+        streak = self.stats.get_streak()
+        self.stat_streak.config(text=f"连续 {streak} 天")
+        self.stat_today.config(
+            text=f"今日 {summary['focus_count']} 轮 · {summary['focus_minutes']} 分钟")
 
     # ─────────── 全部完成 ───────────
     def _handle_complete(self):
@@ -572,24 +977,28 @@ class StudyOnTimeApp:
 
     # ─────────── 统计窗口 ───────────
     def _open_stats(self):
+        T = Theme
         win = tk.Toplevel(self.root)
         win.title("专注统计")
-        win.geometry("500x620")
-        win.configure(bg=Theme.BG)
+        win.geometry("520x640")
+        win.configure(bg=T.bg)
         win.attributes("-topmost", True)
         win.grab_set()
         win.transient(self.root)
 
         stats_view = StatsView(win, self.stats, self.root)
-        stats_view.frame.pack(fill="both", expand=True)
+        win._stats_view = stats_view   # 供主题切换时刷新
+        self.stats_win_ref = win
+        stats_view.frame.pack(fill="both", expand=True, padx=8, pady=(8, 0))
 
-        tk.Button(win, text="关闭", font=("Segoe UI", 11, "bold"),
-                  bg=Theme.ACCENT, fg="white", bd=0, width=10, height=1,
-                  cursor="hand2", command=win.destroy).pack(pady=(5, 10))
+        RoundedButton(win, text="关闭", font=(FONT, 10, "bold"),
+                      bg=T.accent, fg="#ffffff", hover=lighten(T.accent, 0.12),
+                      radius=10, padx=22, pady=7,
+                      command=win.destroy).pack(pady=(6, 12))
 
     # ─────────── 设置窗口 ───────────
     def _open_settings(self):
-        SettingsWindow(self.root, self.config, self)
+        self.settings_win = SettingsWindow(self.root, self.config, self)
 
     # ─────────── 托盘 ───────────
     def _show_from_tray(self):
@@ -623,7 +1032,6 @@ class StudyOnTimeApp:
                 "是否恢复？"
             )
             if reply:
-                # 恢复计时
                 self._recover_session(status)
             else:
                 TimerEngine.clear_status()
@@ -722,49 +1130,46 @@ class SettingsWindow:
     def __init__(self, parent, config, app):
         self.config = config
         self.app = app
+        T = Theme
         self.win = tk.Toplevel(parent)
         self.win.title("设置")
-        self.win.geometry("500x620")
-        self.win.configure(bg=Theme.BG)
+        self.win.geometry("540x640")
+        self.win.minsize(520, 600)
+        self.win.configure(bg=T.bg)
         self.win.attributes("-topmost", True)
         self.win.grab_set()
         self.win.transient(parent)
 
         self.current_page = tk.StringVar(value="time")
+        self._tab_btns = {}
         self._build()
 
     def _build(self):
-        tk.Label(self.win, text="⚙ 设置", font=("Segoe UI", 14, "bold"),
-                 bg=Theme.BG, fg=Theme.TEXT_BRIGHT).pack(pady=(15, 5))
+        T = Theme
+        tk.Label(self.win, text="设置", font=(FONT, 15, "bold"),
+                 bg=T.bg, fg=T.fg).pack(pady=(16, 10))
 
-        tab_frame = tk.Frame(self.win, bg=Theme.BG)
-        tab_frame.pack(fill="x", padx=20, pady=(0, 10))
+        # 分段选项卡
+        tab_frame = tk.Frame(self.win, bg=T.bg)
+        tab_frame.pack(pady=(0, 10))
 
-        tabs = [
-            ("time", "⏱ 时间"),
-            ("alert", "🔔 提醒"),
-            ("sound", "🎵 铃声"),
-            ("plans", "📋 计划"),
-            ("general", "🔧 通用"),
-        ]
+        tabs = [("time", "时间"), ("alert", "提醒"), ("sound", "铃声"),
+                ("plans", "计划"), ("general", "通用")]
         for key, label in tabs:
-            btn = tk.Button(tab_frame, text=label, font=("Segoe UI", 9),
-                            bg=Theme.BG_CARD if self.current_page.get() == key else Theme.BG_INPUT,
-                            fg=Theme.TEXT_BRIGHT if self.current_page.get() == key else Theme.TEXT_DIM,
-                            bd=0, padx=10, pady=4, cursor="hand2",
-                            command=lambda k=key: self._switch_page(k))
-            btn.pack(side="left", padx=2)
+            b = RoundedButton(tab_frame, text=label, font=(FONT, 9),
+                              bg=T.bg, fg=T.subtle, hover=T.btn_active,
+                              radius=9, padx=14, pady=5,
+                              command=lambda k=key: self._switch_page(k))
+            b.pack(side="left", padx=2)
+            self._tab_btns[key] = b
 
-        self.tab_buttons = {}
-        for i, (key, label) in enumerate(tabs):
-            self.tab_buttons[key] = list(tab_frame.winfo_children())[i]
+        self.content = tk.Frame(self.win, bg=T.bg)
+        self.content.pack(fill="both", expand=True, padx=24)
 
-        self.content = tk.Frame(self.win, bg=Theme.BG)
-        self.content.pack(fill="both", expand=True, padx=20)
-
-        tk.Button(self.win, text="保存设置", font=("Segoe UI", 12, "bold"),
-                  bg=Theme.ACCENT, fg="white", bd=0, width=18, height=2, cursor="hand2",
-                  command=self._save_all).pack(pady=(5, 15))
+        RoundedButton(self.win, text="保存设置", font=(FONT, 11, "bold"),
+                      bg=T.accent, fg="#ffffff", hover=lighten(T.accent, 0.12),
+                      radius=10, padx=28, pady=8,
+                      command=self._save_all).pack(pady=(8, 14))
 
         self._build_time_page()
         self._build_alert_page()
@@ -773,13 +1178,27 @@ class SettingsWindow:
         self._build_general_page()
         self._switch_page("time")
 
+    def refresh_theme(self):
+        """主题切换时刷新表格行颜色"""
+        T = Theme
+        self.plans_tree.tag_configure("row", foreground=T.fg)
+        style = ttk.Style()
+        style.configure("Treeview", background=T.card, foreground=T.fg,
+                        fieldbackground=T.card, borderwidth=0)
+        style.configure("Treeview.Heading", background=T.btn,
+                        foreground=T.fg, borderwidth=0)
+        self._refresh_plans_tree()
+
     def _switch_page(self, key):
+        T = Theme
         self.current_page.set(key)
-        for k, btn in self.tab_buttons.items():
+        for k, btn in self._tab_btns.items():
             if k == key:
-                btn.config(bg=Theme.BG_CARD, fg=Theme.TEXT_BRIGHT)
+                btn.set_colors(bg=T.card, fg=T.fg, hover=T.card,
+                               outline=T.card_border)
             else:
-                btn.config(bg=Theme.BG_INPUT, fg=Theme.TEXT_DIM)
+                btn.set_colors(bg=T.bg, fg=T.subtle, hover=T.btn_active,
+                               outline="")
         pages = {"time": self.page_time, "alert": self.page_alert,
                  "sound": self.page_sound, "plans": self.page_plans,
                  "general": self.page_general}
@@ -789,12 +1208,41 @@ class SettingsWindow:
             else:
                 page.pack_forget()
 
-    def _build_time_page(self):
-        page = tk.Frame(self.content, bg=Theme.BG)
-        self.page_time = page
+    # ---- 行容器工具 ----
+    def _row(self, parent, label_text):
+        T = Theme
+        row = tk.Frame(parent, bg=T.bg)
+        row.pack(fill="x", pady=4)
+        tk.Label(row, text=label_text, font=(FONT, 9),
+                 bg=T.bg, fg=T.fg).pack(side="left")
+        return row
 
-        tk.Label(page, text="时间设置（分钟）", font=("Segoe UI", 11, "bold"),
-                 bg=Theme.BG, fg=Theme.TEXT).pack(anchor="w", pady=(5, 8))
+    def _stepper(self, parent, label_text, var, min_val, max_val):
+        T = Theme
+        row = self._row(parent, label_text)
+        st = NumberStepper(row, var, min_val, max_val, bg=T.bg,
+                           btn_bg=T.btn, btn_hover=T.btn_active, fg=T.fg)
+        st.pack(side="right")
+        return st
+
+    def _switch(self, parent, label_text, initial, command=None):
+        T = Theme
+        row = self._row(parent, label_text)
+        sw = ToggleSwitch(row, initial=initial, command=command,
+                          on_color=T.accent, off_color=T.btn_active)
+        sw.pack(side="right")
+        return sw
+
+    def _section(self, parent, text):
+        T = Theme
+        tk.Label(parent, text=text, font=(FONT, 11, "bold"),
+                 bg=T.bg, fg=T.fg).pack(anchor="w", pady=(4, 6))
+
+    # ---- 时间页 ----
+    def _build_time_page(self):
+        page = tk.Frame(self.content, bg=Theme.bg)
+        self.page_time = page
+        self._section(page, "时间设置（分钟）")
 
         self.focus_var = tk.IntVar(value=self.config.get("focus_time", 25))
         self.short_var = tk.IntVar(value=self.config.get("short_rest", 5))
@@ -802,87 +1250,82 @@ class SettingsWindow:
         self.interval_var = tk.IntVar(value=self.config.get("long_rest_interval", 4))
         self.cycles_var = tk.IntVar(value=self.config.get("total_cycles", 8))
 
-        self._spin(page, "专注时间", self.focus_var, 1, 120)
-        self._spin(page, "短休息", self.short_var, 1, 60)
-        self._spin(page, "长休息", self.long_var, 1, 60)
-        self._spin(page, "长休息间隔轮数", self.interval_var, 1, 20)
-        self._spin(page, "总轮数", self.cycles_var, 1, 30)
+        self._stepper(page, "专注时间", self.focus_var, 1, 120)
+        self._stepper(page, "短休息", self.short_var, 1, 60)
+        self._stepper(page, "长休息", self.long_var, 1, 60)
+        self._stepper(page, "长休息间隔轮数", self.interval_var, 1, 20)
+        self._stepper(page, "总轮数", self.cycles_var, 1, 30)
 
+    # ---- 提醒页 ----
     def _build_alert_page(self):
-        page = tk.Frame(self.content, bg=Theme.BG)
+        page = tk.Frame(self.content, bg=Theme.bg)
         self.page_alert = page
+        self._section(page, "提醒方式")
 
-        tk.Label(page, text="提醒方式", font=("Segoe UI", 11, "bold"),
-                 bg=Theme.BG, fg=Theme.TEXT).pack(anchor="w", pady=(5, 8))
-
-        self.sound_enabled_var = tk.BooleanVar(value=self.config.get("sound_enabled", True))
-        self.popup_var = tk.BooleanVar(value=self.config.get("notify_popup", True))
-        self.continuous_var = tk.BooleanVar(value=self.config.get("continuous_alert", True))
-
-        self._check(page, "声音提醒", self.sound_enabled_var)
-        self._check(page, "弹窗提醒", self.popup_var)
-        self._check(page, "连续铃声提醒", self.continuous_var)
+        self.sw_sound = self._switch(page, "声音提醒",
+                                     self.config.get("sound_enabled", True))
+        self.sw_popup = self._switch(page, "弹窗提醒",
+                                     self.config.get("notify_popup", True))
+        self.sw_continuous = self._switch(page, "连续铃声提醒",
+                                          self.config.get("continuous_alert", True))
 
         self.alert_dur_var = tk.IntVar(value=self.config.get("alert_duration", 15))
-        self._spin(page, "连续铃声持续秒数", self.alert_dur_var, 3, 120)
+        self._stepper(page, "连续铃声持续秒数", self.alert_dur_var, 3, 120)
 
         self.alert_interval_var = tk.IntVar(value=self.config.get("alert_interval", 2))
-        self._spin(page, "铃声间隔秒数", self.alert_interval_var, 1, 10)
+        self._stepper(page, "铃声间隔秒数", self.alert_interval_var, 1, 10)
 
+    # ---- 铃声页 ----
     def _build_sound_page(self):
-        page = tk.Frame(self.content, bg=Theme.BG)
+        T = Theme
+        page = tk.Frame(self.content, bg=T.bg)
         self.page_sound = page
+        self._section(page, "铃声设置")
 
-        tk.Label(page, text="铃声设置", font=("Segoe UI", 11, "bold"),
-                 bg=Theme.BG, fg=Theme.TEXT).pack(anchor="w", pady=(5, 8))
-
-        self.sound_selectors_frame = tk.Frame(page, bg=Theme.BG)
+        self.sound_selectors_frame = tk.Frame(page, bg=T.bg)
         self.sound_selectors_frame.pack(fill="x")
         self._rebuild_sound_selectors()
 
-        tk.Label(page, text="自定义音乐文件", font=("Segoe UI", 9, "bold"),
-                 bg=Theme.BG, fg=Theme.TEXT).pack(anchor="w", pady=(5, 2))
+        tk.Label(page, text="自定义音乐文件（支持 WAV/MP3/WMA/MID，导入后可在上方选择）",
+                 font=(FONT, 8), bg=T.bg, fg=T.subtle,
+                 justify="left", wraplength=460).pack(anchor="w", pady=(10, 4))
 
-        info_frame = tk.Frame(page, bg=Theme.BG_CARD)
-        info_frame.pack(fill="x", pady=2)
-        tk.Label(info_frame, text="支持 WAV/MP3/WMA/MID\n导入后可在上方下拉选择",
-                 font=("Segoe UI", 8), bg=Theme.BG_CARD, fg=Theme.TEXT_DIM,
-                 justify="left").pack(anchor="w", padx=8, pady=4)
+        RoundedButton(page, text="导入音乐文件", font=(FONT, 9),
+                      bg=T.btn, fg=T.fg, hover=T.btn_active, outline=T.card_border,
+                      radius=9, padx=12, pady=5,
+                      command=self._import_music).pack(anchor="w", pady=(0, 6))
 
-        tk.Button(page, text="📁 导入音乐文件", font=("Segoe UI", 9),
-                  bg=Theme.BG_INPUT, fg=Theme.TEXT, bd=0, padx=10, pady=3, cursor="hand2",
-                  command=self._import_music).pack(anchor="w", pady=(2, 5))
-
-        tk.Label(page, text="已导入的音乐:", font=("Segoe UI", 9),
-                 bg=Theme.BG, fg=Theme.TEXT_DIM).pack(anchor="w")
-        self.music_listbox = tk.Listbox(page, font=("Segoe UI", 9), bg=Theme.BG_CARD, fg=Theme.TEXT,
-                                        bd=0, height=4, selectbackground=Theme.ACCENT,
-                                        selectforeground="white")
-        self.music_listbox.pack(fill="x", pady=(2, 5))
+        self.music_listbox = tk.Listbox(page, font=(FONT, 9), bg=T.card, fg=T.fg,
+                                        bd=0, height=4, selectbackground=T.accent,
+                                        selectforeground="white",
+                                        highlightthickness=1,
+                                        highlightcolor=T.card_border,
+                                        highlightbackground=T.card_border)
+        self.music_listbox.pack(fill="x", pady=(0, 6))
         self._refresh_music_list()
 
-        btn_row = tk.Frame(page, bg=Theme.BG)
+        btn_row = tk.Frame(page, bg=T.bg)
         btn_row.pack(fill="x")
-        tk.Button(btn_row, text="▶ 试听", font=("Segoe UI", 8),
-                  bg=Theme.BG_INPUT, fg=Theme.TEXT, bd=0, padx=8, cursor="hand2",
-                  command=self._preview_music).pack(side="left", padx=2)
-        tk.Button(btn_row, text="⏹ 停止", font=("Segoe UI", 8),
-                  bg=Theme.BG_INPUT, fg=Theme.TEXT, bd=0, padx=8, cursor="hand2",
-                  command=self._stop_preview).pack(side="left", padx=2)
-        tk.Button(btn_row, text="🗑 删除", font=("Segoe UI", 8),
-                  bg=Theme.BG_INPUT, fg=Theme.TEXT, bd=0, padx=8, cursor="hand2",
-                  command=self._delete_music).pack(side="left", padx=2)
+        for text, cmd in (("试听", self._preview_music),
+                          ("停止", self._stop_preview),
+                          ("删除", self._delete_music)):
+            RoundedButton(btn_row, text=text, font=(FONT, 9),
+                          bg=T.btn, fg=T.fg, hover=T.btn_active,
+                          outline=T.card_border, radius=8, padx=12, pady=4,
+                          command=cmd).pack(side="left", padx=(0, 6))
 
         self.preview_status_var = tk.StringVar(value="")
         tk.Label(page, textvariable=self.preview_status_var,
-                 font=("Segoe UI", 8), bg=Theme.BG, fg=Theme.TEXT_DIM).pack(anchor="w", pady=(5, 0))
+                 font=(FONT, 8), bg=T.bg, fg=T.subtle).pack(anchor="w", pady=(6, 0))
 
         self.preview_progress = ttk.Progressbar(page, orient="horizontal",
-                                                length=380, mode="determinate")
-        self.preview_progress.pack(fill="x", pady=(2, 5))
+                                                length=380, mode="determinate",
+                                                style="Custom.Horizontal.TProgressbar")
+        self.preview_progress.pack(fill="x", pady=(4, 5))
         self._preview_timer_id = None
 
     def _rebuild_sound_selectors(self):
+        T = Theme
         for child in self.sound_selectors_frame.winfo_children():
             child.destroy()
 
@@ -902,33 +1345,29 @@ class SettingsWindow:
         music_files = Config.list_music_files()
         all_items = builtin_items + music_files
 
-        def make_resolver(var, default_key):
+        def make_resolver(var):
             def resolver(val):
-                if val in builtin_map:
-                    var.set(builtin_map[val])
-                else:
-                    var.set(val)
+                var.set(builtin_map.get(val, val))
             return resolver
 
-        for label_text, var_name, default_key in [
-            ("专注结束铃声", "sf_focus", "ding-dong"),
-            ("休息结束铃声", "sf_rest", "morning-bell"),
-            ("全部完成铃声", "sf_complete", "fanfare"),
+        for label_text, var_name, cfg_key, default_key in [
+            ("专注结束铃声", "sf_focus", "sound_focus_end", "ding-dong"),
+            ("休息结束铃声", "sf_rest", "sound_rest_end", "morning-bell"),
+            ("全部完成铃声", "sf_complete", "sound_complete", "fanfare"),
         ]:
-            row = tk.Frame(self.sound_selectors_frame, bg=Theme.BG)
-            row.pack(fill="x", pady=2)
-            tk.Label(row, text=label_text, font=("Segoe UI", 9),
-                     bg=Theme.BG, fg=Theme.TEXT_DIM).pack(side="left")
+            row = tk.Frame(self.sound_selectors_frame, bg=T.bg)
+            row.pack(fill="x", pady=3)
+            tk.Label(row, text=label_text, font=(FONT, 9),
+                     bg=T.bg, fg=T.fg).pack(side="left")
 
-            config_key = f"sound_{label_text[:2]}"
-            current = self.config.get(f"sound_{var_name.replace('sf_', '')}_end" if var_name != "sf_complete" else "sound_complete", default_key)
+            current = self.config.get(cfg_key, default_key)
             if not hasattr(self, f"{var_name}_var"):
                 setattr(self, f"{var_name}_var", tk.StringVar(value=current))
             var = getattr(self, f"{var_name}_var")
             current_display = self._sound_to_display(var.get(), builtin_map)
-            display_var = tk.StringVar(value=current_display)
-            ttk.OptionMenu(row, display_var, current_display, *all_items,
-                           command=make_resolver(var, default_key)).pack(side="right")
+            DropdownButton(row, all_items, current=current_display,
+                           command=make_resolver(var), theme=Theme,
+                           font=(FONT, 9)).pack(side="right")
 
     @staticmethod
     def _sound_to_display(sound_val, builtin_map):
@@ -1009,15 +1448,15 @@ class SettingsWindow:
             except Exception as e:
                 messagebox.showerror("错误", f"删除失败：{e}", parent=self.win)
 
+    # ---- 计划页 ----
     def _build_plans_page(self):
-        page = tk.Frame(self.content, bg=Theme.BG)
+        T = Theme
+        page = tk.Frame(self.content, bg=T.bg)
         self.page_plans = page
+        self._section(page, "专注计划管理")
 
-        tk.Label(page, text="专注计划管理", font=("Segoe UI", 11, "bold"),
-                 bg=Theme.BG, fg=Theme.TEXT).pack(anchor="w", pady=(5, 5))
-
-        list_frame = tk.Frame(page, bg=Theme.BG)
-        list_frame.pack(fill="both", expand=True, pady=(0, 5))
+        list_frame = tk.Frame(page, bg=T.bg)
+        list_frame.pack(fill="both", expand=True, pady=(0, 6))
 
         self.plans_tree = ttk.Treeview(list_frame, columns=("focus", "short", "long", "interval", "cycles"),
                                        show="tree headings", height=6)
@@ -1027,31 +1466,31 @@ class SettingsWindow:
         self.plans_tree.heading("long", text="长休")
         self.plans_tree.heading("interval", text="长休间隔")
         self.plans_tree.heading("cycles", text="总轮数")
-        self.plans_tree.column("#0", width=120)
+        self.plans_tree.column("#0", width=110)
+        self.plans_tree.tag_configure("row", foreground=T.fg)
         self.plans_tree.pack(fill="both", expand=True)
         self._refresh_plans_tree()
 
-        btn_row = tk.Frame(page, bg=Theme.BG)
+        btn_row = tk.Frame(page, bg=T.bg)
         btn_row.pack(fill="x", pady=5)
 
-        tk.Button(btn_row, text="应用此计划", font=("Segoe UI", 9),
-                  bg=Theme.ACCENT, fg="white", bd=0, padx=8, cursor="hand2",
-                  command=self._apply_selected_plan).pack(side="left", padx=2)
-        tk.Button(btn_row, text="编辑", font=("Segoe UI", 9),
-                  bg=Theme.BG_INPUT, fg=Theme.TEXT, bd=0, padx=8, cursor="hand2",
-                  command=self._edit_plan).pack(side="left", padx=2)
-        tk.Button(btn_row, text="新建", font=("Segoe UI", 9),
-                  bg=Theme.BG_INPUT, fg=Theme.TEXT, bd=0, padx=8, cursor="hand2",
-                  command=self._new_plan).pack(side="left", padx=2)
-        tk.Button(btn_row, text="删除", font=("Segoe UI", 9),
-                  bg=Theme.BG_INPUT, fg=Theme.TEXT, bd=0, padx=8, cursor="hand2",
-                  command=self._delete_plan).pack(side="left", padx=2)
+        RoundedButton(btn_row, text="应用此计划", font=(FONT, 9, "bold"),
+                      bg=T.accent, fg="#ffffff", hover=lighten(T.accent, 0.12),
+                      radius=8, padx=12, pady=5,
+                      command=self._apply_selected_plan).pack(side="left", padx=(0, 6))
+        for text, cmd in (("编辑", self._edit_plan),
+                          ("新建", self._new_plan),
+                          ("删除", self._delete_plan)):
+            RoundedButton(btn_row, text=text, font=(FONT, 9),
+                          bg=T.btn, fg=T.fg, hover=T.btn_active,
+                          outline=T.card_border, radius=8, padx=12, pady=5,
+                          command=cmd).pack(side="left", padx=(0, 6))
 
     def _refresh_plans_tree(self):
         for item in self.plans_tree.get_children():
             self.plans_tree.delete(item)
         for p in self.config.plans:
-            self.plans_tree.insert("", "end", text=p["name"], values=(
+            self.plans_tree.insert("", "end", text=p["name"], tags=("row",), values=(
                 p.get("focus_time", ""), p.get("short_rest", ""), p.get("long_rest", ""),
                 p.get("long_rest_interval", ""), p.get("total_cycles", "")
             ))
@@ -1065,6 +1504,7 @@ class SettingsWindow:
         plan = self.config.get_plan(name)
         if plan:
             self.app._apply_plan_to_config(plan)
+            self.app._refresh_plan_chips()
             messagebox.showinfo("成功", f"已应用计划「{name}」", parent=self.win)
 
     def _edit_plan(self):
@@ -1093,31 +1533,38 @@ class SettingsWindow:
             self.config.delete_plan(name)
             self._refresh_plans_tree()
 
+    # ---- 通用页 ----
     def _build_general_page(self):
-        page = tk.Frame(self.content, bg=Theme.BG)
+        T = Theme
+        page = tk.Frame(self.content, bg=T.bg)
         self.page_general = page
+        self._section(page, "通用设置")
 
-        tk.Label(page, text="通用设置", font=("Segoe UI", 11, "bold"),
-                 bg=Theme.BG, fg=Theme.TEXT).pack(anchor="w", pady=(5, 8))
+        self.sw_autostart = self._switch(page, "开机自启动",
+                                         StudyOnTimeApp.is_auto_start())
+        self.sw_dark = self._switch(page, "暗色主题",
+                                    self.config.get("dark_theme", False),
+                                    command=self._on_theme_toggle)
+        self.sw_tray = self._switch(page, "关闭时最小化到托盘",
+                                    self.config.get("tray_minimize", True))
 
-        # 开机自启
-        self.autostart_var = tk.BooleanVar(value=StudyOnTimeApp.is_auto_start())
-        self._check(page, "开机自启动", self.autostart_var)
+        tk.Label(page, text="快捷键：Space 开始/暂停 · S 停止 · K 跳过 · "
+                            "M 迷你模式 · T 切换主题",
+                 font=(FONT, 8), bg=T.bg, fg=T.subtle,
+                 justify="left", wraplength=460).pack(anchor="w", pady=(16, 0))
 
-        # 托盘最小化
-        self.tray_minimize_var = tk.BooleanVar(value=self.config.get("tray_minimize", True))
-        self._check(page, "关闭时最小化到托盘", self.tray_minimize_var)
-
-        tk.Label(page, text="💡 v5 新功能：\n"
-                            "• 任务意图：在主界面输入框填写任务名\n"
-                            "• 标签系统：用 # 添加标签（如 写报告 #工作）\n"
-                            "• 统计图表：点击 📊 查看柱状图和历史\n"
-                            "• 环境音：专注时播放白噪音辅助专注\n"
-                            "• 迷你模式：置顶小窗口显示倒计时\n"
-                            "• 崩溃恢复：意外关闭后可恢复上次会话\n"
-                            "• 基于时间戳的精准计时（无漂移）",
-                 font=("Segoe UI", 8), bg=Theme.BG, fg=Theme.TEXT_DIM,
-                 justify="left").pack(anchor="w", pady=(15, 0))
+    def _on_theme_toggle(self, dark):
+        """暗色主题开关: 立即生效"""
+        self.config.set("dark_theme", dark)
+        set_theme(dark)
+        self.app._refresh_theme()
+        # 已打开的窗口同步刷新（本设置窗 + 统计窗）
+        self.refresh_theme()
+        stat_ref = getattr(self.app, "stats_win_ref", None)
+        if stat_ref and stat_ref.winfo_exists():
+            sv = getattr(stat_ref, "_stats_view", None)
+            if sv:
+                sv.refresh_theme()
 
     def _save_all(self):
         self.config.set("focus_time", self.focus_var.get())
@@ -1125,9 +1572,9 @@ class SettingsWindow:
         self.config.set("long_rest", self.long_var.get())
         self.config.set("long_rest_interval", self.interval_var.get())
         self.config.set("total_cycles", self.cycles_var.get())
-        self.config.set("sound_enabled", self.sound_enabled_var.get())
-        self.config.set("notify_popup", self.popup_var.get())
-        self.config.set("continuous_alert", self.continuous_var.get())
+        self.config.set("sound_enabled", self.sw_sound.get())
+        self.config.set("notify_popup", self.sw_popup.get())
+        self.config.set("continuous_alert", self.sw_continuous.get())
         self.config.set("alert_duration", self.alert_dur_var.get())
         self.config.set("alert_interval", self.alert_interval_var.get())
         if hasattr(self, "sf_focus_var"):
@@ -1136,32 +1583,17 @@ class SettingsWindow:
             self.config.set("sound_rest_end", self.sf_rest_var.get())
         if hasattr(self, "sf_complete_var"):
             self.config.set("sound_complete", self.sf_complete_var.get())
-        self.config.set("tray_minimize", self.tray_minimize_var.get())
+        self.config.set("tray_minimize", self.sw_tray.get())
 
         # 开机自启
-        StudyOnTimeApp.set_auto_start(self.autostart_var.get())
+        StudyOnTimeApp.set_auto_start(self.sw_autostart.get())
 
         if self.app and not self.app.engine.is_running:
             self.app._update_display_idle()
+        if self.app:
+            self.app._refresh_plan_chips()
         messagebox.showinfo("成功", "设置已保存", parent=self.win)
         self.win.destroy()
-
-    def _spin(self, parent, label_text, var, min_val, max_val):
-        row = tk.Frame(parent, bg=Theme.BG)
-        row.pack(fill="x", pady=3)
-        tk.Label(row, text=label_text, font=("Segoe UI", 9),
-                 bg=Theme.BG, fg=Theme.TEXT).pack(side="left")
-        tk.Spinbox(row, from_=min_val, to=max_val, textvariable=var, width=6,
-                   font=("Segoe UI", 10), bg=Theme.BG_CARD, fg=Theme.TEXT, bd=0,
-                   insertbackground=Theme.TEXT).pack(side="right")
-
-    def _check(self, parent, label_text, var):
-        row = tk.Frame(parent, bg=Theme.BG)
-        row.pack(fill="x", pady=2)
-        tk.Label(row, text=label_text, font=("Segoe UI", 9),
-                 bg=Theme.BG, fg=Theme.TEXT).pack(side="left")
-        tk.Checkbutton(row, variable=var, bg=Theme.BG, bd=0,
-                       activebackground=Theme.BG, selectcolor=Theme.BG_INPUT).pack(side="right")
 
 
 # ═══════════════════ 计划编辑对话框 ═══════════════════
@@ -1171,10 +1603,11 @@ class PlanEditDialog:
         self.settings_win = settings_win
         self.editing = plan is not None
 
+        T = Theme
         self.win = tk.Toplevel(parent)
         self.win.title("编辑计划" if self.editing else "新建计划")
-        self.win.geometry("420x520")
-        self.win.configure(bg=Theme.BG)
+        self.win.geometry("420x480")
+        self.win.configure(bg=T.bg)
         self.win.attributes("-topmost", True)
         self.win.grab_set()
         self.win.transient(parent)
@@ -1186,38 +1619,57 @@ class PlanEditDialog:
         self.long_var = tk.IntVar(value=p.get("long_rest", 15))
         self.interval_var = tk.IntVar(value=p.get("long_rest_interval", 4))
         self.cycles_var = tk.IntVar(value=p.get("total_cycles", 8))
-        self.continuous_var = tk.BooleanVar(value=p.get("continuous_alert", True))
         self.alert_dur_var = tk.IntVar(value=p.get("alert_duration", 15))
 
-        self._build()
+        self._build(p)
 
-    def _build(self):
+    def _build(self, p):
+        T = Theme
         tk.Label(self.win, text="编辑计划" if self.editing else "新建计划",
-                 font=("Segoe UI", 14, "bold"), bg=Theme.BG, fg=Theme.TEXT_BRIGHT).pack(pady=(15, 10))
+                 font=(FONT, 14, "bold"), bg=T.bg, fg=T.fg).pack(pady=(16, 8))
 
-        content = tk.Frame(self.win, bg=Theme.BG)
-        content.pack(fill="both", expand=True, padx=25)
+        content = tk.Frame(self.win, bg=T.bg)
+        content.pack(fill="both", expand=True, padx=26)
 
-        tk.Label(content, text="计划名称 *", font=("Segoe UI", 9),
-                 bg=Theme.BG, fg=Theme.TEXT).pack(anchor="w")
-        tk.Entry(content, textvariable=self.name_var, font=("Segoe UI", 10),
-                 bg=Theme.BG_CARD, fg=Theme.TEXT, bd=0, width=30,
-                 insertbackground=Theme.TEXT).pack(pady=(2, 8))
+        tk.Label(content, text="计划名称 *", font=(FONT, 9),
+                 bg=T.bg, fg=T.fg).pack(anchor="w")
+        tk.Entry(content, textvariable=self.name_var, font=(FONT, 10),
+                 bg=T.card, fg=T.fg, bd=0, width=30,
+                 highlightthickness=1, highlightcolor=T.accent,
+                 highlightbackground=T.card_border,
+                 insertbackground=T.fg).pack(pady=(3, 10), ipady=4, fill="x")
 
-        tk.Label(content, text="时间设置（分钟）", font=("Segoe UI", 10, "bold"),
-                 bg=Theme.BG, fg=Theme.TEXT).pack(anchor="w", pady=(5, 3))
-        self._spin(content, "专注时间", self.focus_var, 1, 120)
-        self._spin(content, "短休息", self.short_var, 1, 60)
-        self._spin(content, "长休息", self.long_var, 1, 60)
-        self._spin(content, "长休息间隔轮数", self.interval_var, 1, 20)
-        self._spin(content, "总轮数", self.cycles_var, 1, 30)
+        tk.Label(content, text="时间设置（分钟）", font=(FONT, 10, "bold"),
+                 bg=T.bg, fg=T.fg).pack(anchor="w", pady=(4, 2))
+        self._stepper(content, "专注时间", self.focus_var, 1, 120)
+        self._stepper(content, "短休息", self.short_var, 1, 60)
+        self._stepper(content, "长休息", self.long_var, 1, 60)
+        self._stepper(content, "长休息间隔轮数", self.interval_var, 1, 20)
+        self._stepper(content, "总轮数", self.cycles_var, 1, 30)
 
-        self._check(content, "连续铃声提醒", self.continuous_var)
-        self._spin(content, "连续铃声持续秒数", self.alert_dur_var, 3, 120)
+        row = tk.Frame(content, bg=T.bg)
+        row.pack(fill="x", pady=4)
+        tk.Label(row, text="连续铃声提醒", font=(FONT, 9),
+                 bg=T.bg, fg=T.fg).pack(side="left")
+        self.sw_continuous = ToggleSwitch(
+            row, initial=p.get("continuous_alert", True),
+            on_color=T.accent, off_color=T.btn_active)
+        self.sw_continuous.pack(side="right")
+        self._stepper(content, "连续铃声持续秒数", self.alert_dur_var, 3, 120)
 
-        tk.Button(self.win, text="保存", font=("Segoe UI", 12, "bold"),
-                  bg=Theme.ACCENT, fg="white", bd=0, width=15, height=2, cursor="hand2",
-                  command=self._save).pack(pady=(10, 15))
+        RoundedButton(self.win, text="保存", font=(FONT, 11, "bold"),
+                      bg=T.accent, fg="#ffffff", hover=lighten(T.accent, 0.12),
+                      radius=10, padx=26, pady=8,
+                      command=self._save).pack(pady=(10, 16))
+
+    def _stepper(self, parent, label_text, var, min_val, max_val):
+        T = Theme
+        row = tk.Frame(parent, bg=T.bg)
+        row.pack(fill="x", pady=3)
+        tk.Label(row, text=label_text, font=(FONT, 9),
+                 bg=T.bg, fg=T.fg).pack(side="left")
+        NumberStepper(row, var, min_val, max_val, bg=T.bg,
+                      btn_bg=T.btn, btn_hover=T.btn_active, fg=T.fg).pack(side="right")
 
     def _save(self):
         name = self.name_var.get().strip()
@@ -1232,34 +1684,28 @@ class PlanEditDialog:
             "long_rest": self.long_var.get(),
             "long_rest_interval": self.interval_var.get(),
             "total_cycles": self.cycles_var.get(),
-            "continuous_alert": self.continuous_var.get(),
+            "continuous_alert": self.sw_continuous.get(),
             "alert_duration": self.alert_dur_var.get(),
         }
         self.config.add_plan(plan)
         self.settings_win._refresh_plans_tree()
+        # 主界面 chips 同步
+        app = self.settings_win.app
+        if app:
+            app._rebuild_plan_chips()
         messagebox.showinfo("成功", f"计划「{name}」已保存", parent=self.win)
         self.win.destroy()
-
-    def _spin(self, parent, label_text, var, min_val, max_val):
-        row = tk.Frame(parent, bg=Theme.BG)
-        row.pack(fill="x", pady=2)
-        tk.Label(row, text=label_text, font=("Segoe UI", 9),
-                 bg=Theme.BG, fg=Theme.TEXT).pack(side="left")
-        tk.Spinbox(row, from_=min_val, to=max_val, textvariable=var, width=6,
-                   font=("Segoe UI", 10), bg=Theme.BG_CARD, fg=Theme.TEXT, bd=0,
-                   insertbackground=Theme.TEXT).pack(side="right")
-
-    def _check(self, parent, label_text, var):
-        row = tk.Frame(parent, bg=Theme.BG)
-        row.pack(fill="x", pady=2)
-        tk.Label(row, text=label_text, font=("Segoe UI", 9),
-                 bg=Theme.BG, fg=Theme.TEXT).pack(side="left")
-        tk.Checkbutton(row, variable=var, bg=Theme.BG, bd=0,
-                       activebackground=Theme.BG, selectcolor=Theme.BG_INPUT).pack(side="right")
 
 
 # ═══════════════════ 入口 ═══════════════════
 def main():
+    # DPI 感知（高分屏清晰）
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        pass
+
     # 确保环境音已生成
     ensure_ambient_sounds()
 

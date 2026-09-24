@@ -1,14 +1,13 @@
 """
-迷你模式模块 v5
-- 140x50 无边框置顶小窗口
-- 只显示阶段图标 + 剩余时间
-- 鼠标拖动移动位置
-- 双击恢复主窗口
-- 右键菜单操作
+迷你模式模块 v7
+- 168x54 无边框置顶小窗口 (Canvas 自绘: 圆角边框 + 阶段色竖条 + 文字标签)
+- 鼠标拖动移动位置 / 双击恢复主窗口 / 右键菜单操作
 """
 import tkinter as tk
 from theme import Theme
 from timer_engine import Phase
+
+FONT = "Segoe UI"
 
 
 class MiniMode:
@@ -26,27 +25,46 @@ class MiniMode:
         self.win = tk.Toplevel(self.app.root)
         self.win.overrideredirect(True)
         self.win.attributes("-topmost", True)
-        self.win.configure(bg=Theme.BG_CARD)
+        self.win.configure(bg=Theme.card_border)
 
         # 初始位置：屏幕右上角
         sw = self.win.winfo_screenwidth()
-        self.win.geometry(f"150x50+{sw - 170}+20")
+        self.win.geometry(f"168x54+{sw - 188}+20")
 
-        # 内容
-        self.icon_label = tk.Label(self.win, text="🎯", font=("Segoe UI", 14),
-                                    bg=Theme.BG_CARD, fg=Theme.TEXT_BRIGHT)
-        self.icon_label.pack(side="left", padx=(8, 4))
-
-        self.time_label = tk.Label(self.win, text="25:00", font=("Segoe UI", 16, "bold"),
-                                    bg=Theme.BG_CARD, fg=Theme.TEXT_BRIGHT)
-        self.time_label.pack(side="left", padx=(0, 8))
+        self.canvas = tk.Canvas(self.win, width=168, height=54,
+                                bg=Theme.card_border, highlightthickness=0, bd=0)
+        self.canvas.pack(fill="both", expand=True)
 
         # 拖动绑定
-        for widget in [self.win, self.icon_label, self.time_label]:
+        for widget in (self.win, self.canvas):
             widget.bind("<ButtonPress-1>", self._on_drag_start)
             widget.bind("<B1-Motion>", self._on_drag_motion)
             widget.bind("<Double-Button-1>", lambda e: self.hide())
             widget.bind("<ButtonPress-3>", self._on_right_click)
+
+        self._phase_text = ""
+        self._phase_color = Theme.fg
+        self._time_text = "25:00"
+        self._draw()
+
+    def _draw(self):
+        T = Theme
+        c = self.canvas
+        c.delete("all")
+        w, h = 168, 54
+        # 圆角卡片底
+        from rounded_widgets import round_rect
+        round_rect(c, 0.5, 0.5, w - 0.5, h - 0.5, 12,
+                   fill=T.card, outline=T.card_border)
+        # 左侧阶段色竖条
+        color = self._phase_color
+        round_rect(c, 7, 12, 11, h - 12, 2, fill=color, outline="")
+        # 阶段文字标签
+        c.create_text(20, h / 2 - 9, text=self._phase_text, anchor="w",
+                      font=(FONT, 8, "bold"), fill=color)
+        # 剩余时间
+        c.create_text(20, h / 2 + 8, text=self._time_text, anchor="w",
+                      font=("Consolas", 15, "bold"), fill=T.fg)
 
     def hide(self):
         if self.win and self.win.winfo_exists():
@@ -60,28 +78,23 @@ class MiniMode:
         if not self.win or not self.win.winfo_exists():
             return
 
+        T = Theme
         mm = remaining // 60
         ss = remaining % 60
+        self._time_text = f"{mm:02d}:{ss:02d}"
 
         if phase == Phase.FOCUS:
-            icon = "🎯"
-            color = Theme.ACCENT_FOCUS
+            self._phase_text, self._phase_color = "专注中", T.pomo
         elif phase in (Phase.SHORT_REST, Phase.LONG_REST):
-            icon = "☕"
-            color = Theme.ACCENT_REST
+            self._phase_text, self._phase_color = "休息中", T.brk
         elif phase == Phase.PAUSED:
-            icon = "⏸"
-            color = Theme.ACCENT_PAUSE
+            self._phase_text, self._phase_color = "已暂停", T.PAUSE
         elif phase == Phase.ALERTING:
-            icon = "⏰"
-            color = Theme.ACCENT_ALERT
+            self._phase_text, self._phase_color = "时间到", T.warn
         else:
-            icon = "🎯"
-            color = Theme.TEXT_BRIGHT
+            self._phase_text, self._phase_color = "待开始", T.subtle
 
-        self.icon_label.config(text=icon)
-        self.time_label.config(text=f"{mm:02d}:{ss:02d}", fg=color)
-        self.win.configure(bg=Theme.BG_CARD)
+        self._draw()
 
     def _on_drag_start(self, event):
         self._drag_x = event.x
@@ -94,9 +107,10 @@ class MiniMode:
             self.win.geometry(f"+{x}+{y}")
 
     def _on_right_click(self, event):
-        menu = tk.Menu(self.win, tearoff=0, bg=Theme.BG_CARD, fg=Theme.TEXT,
-                       borderwidth=0, activebackground=Theme.ACCENT,
-                       activeforeground="white")
+        T = Theme
+        menu = tk.Menu(self.win, tearoff=0, bg=T.card, fg=T.fg,
+                       borderwidth=0, activebackground=T.btn_active,
+                       activeforeground=T.fg)
         engine = self.app.engine
         if engine.phase.value == "idle":
             menu.add_command(label="开始专注", command=self.app._toggle_start)

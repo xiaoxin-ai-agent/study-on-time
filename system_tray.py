@@ -129,6 +129,25 @@ user32.PostMessageW.restype = wintypes.BOOL
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
 user32.LoadIconW.restype = wintypes.HICON
 user32.LoadIconW.argtypes = [HINSTANCE, wintypes.LPCWSTR]
+
+IMAGE_ICON = 1
+LR_LOADFROMFILE = 0x00000010
+user32.LoadImageW.restype = wintypes.HICON
+user32.LoadImageW.argtypes = [HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+                              ctypes.c_int, ctypes.c_int, wintypes.UINT]
+
+
+def _load_app_icon(cx=32, cy=32):
+    """从 assets/StudyOnTime.ico 加载应用图标；失败返回 0（调用方回退系统图标）"""
+    try:
+        from icon_loader import icon_path
+        path = icon_path("StudyOnTime.ico")
+        import os
+        if os.path.exists(path):
+            return user32.LoadImageW(None, path, IMAGE_ICON, cx, cy, LR_LOADFROMFILE)
+    except Exception:
+        pass
+    return 0
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.GetCursorPos.argtypes = [LPVOID]
 user32.CreatePopupMenu.restype = HMENU
@@ -197,7 +216,7 @@ class SystemTray:
         wc.cbClsExtra = 0
         wc.cbWndExtra = 0
         wc.hInstance = hInstance
-        wc.hIcon = user32.LoadIconW(None, wintypes.LPCWSTR(IDI_INFORMATION))
+        wc.hIcon = _load_app_icon(32, 32) or user32.LoadIconW(None, wintypes.LPCWSTR(IDI_INFORMATION))
         wc.hCursor = 0
         wc.hbrBackground = 0
         wc.lpszMenuName = None
@@ -230,7 +249,7 @@ class SystemTray:
 
     def _add_icon(self):
         """添加托盘图标"""
-        hIcon = user32.LoadIconW(None, wintypes.LPCWSTR(IDI_INFORMATION))
+        hIcon = _load_app_icon(32, 32) or user32.LoadIconW(None, wintypes.LPCWSTR(IDI_INFORMATION))
         nid = NOTIFYICONDATA()
         nid.cbSize = sizeof(NOTIFYICONDATA)
         nid.hWnd = self._hwnd

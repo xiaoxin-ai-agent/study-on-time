@@ -12,3 +12,7 @@ env/
 # IDE 配置（可选）
 .vscode/
 .idea/
+dist/
+build/
+.build_venv/
+*.spec

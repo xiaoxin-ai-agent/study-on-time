@@ -15,10 +15,10 @@ class VisualEffect:
     # 光晕中心区的透明色（用 -transparentcolor 让该色区域鼠标穿透）
     _TRANSPARENT_COLOR = "#ff00ff"  # 纯洋红，UI 中不会用到
 
-    # 颜色配置（对齐主题 v6.1: 珊瑚橙专注 / 翡翠绿休息 / 暖金完成）
+    # 颜色配置（对齐主题 v7: 暖橙专注 / 薄荷绿休息 / 暖金完成）
     COLORS = {
-        "focus": {"primary": "#ff8a4c", "secondary": "#ff5d6c", "glow": "#ffb17a"},
-        "rest": {"primary": "#3ddc97", "secondary": "#2bb3a3", "glow": "#8ff5c9"},
+        "focus": {"primary": "#ff9f43", "secondary": "#ff6b6b", "glow": "#ffc078"},
+        "rest": {"primary": "#38d9a9", "secondary": "#20c997", "glow": "#8ff5c9"},
         "complete": {"primary": "#fbbf24", "secondary": "#f59e0b", "glow": "#fde68a"},
     }
 

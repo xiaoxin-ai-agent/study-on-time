@@ -1,13 +1,14 @@
 """
-窗口圆角效果 v6.4
+窗口圆角效果 v6.6
 
 Win11: DwmSetWindowAttribute(DWMWA_WINDOW_CORNER_PREFERENCE=33, ROUND)
        → 系统原生抗锯齿圆角 + 阴影, 标题栏完好
 Win10: DWM 不支持该属性 → SetWindowRgn 区域裁剪回退（轻微锯齿）
 
-关键坑: 裁剪坐标系是"窗口矩形"而非"客户区"。Win10 DWM 窗口四周有
-约 8px 不可见缩放边框, 必须用 ClientToScreen 把客户区原点映射到
-窗口坐标, 否则圆角画在屏幕外看不见。
+v6.6 修复: Win10 rgn 路径旧版从"客户区原点"开始裁剪, 标题栏在客户区
+上方(约39px)被整条裁掉 → 窗口无法拖动/最小化/关闭。
+现改为对"窗口矩形"整体裁剪: 标题栏完整保留, 四角圆角画在窗口矩形上
+(含四周不可见缩放边框, 视觉圆角半径略大于客户区半径, 可接受)。
 """
 import ctypes
 from ctypes import wintypes
@@ -19,11 +20,8 @@ try:
 except OSError:
     _dwmapi = None
 
-# ── 原型声明（64 位安全; 未声明时 c_int 截断大句柄 → OverflowError）──
 _user32.GetParent.argtypes = [wintypes.HWND]
 _user32.GetParent.restype = wintypes.HWND
-_user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
-_user32.ClientToScreen.restype = wintypes.BOOL
 _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 _user32.GetWindowRect.restype = wintypes.BOOL
 _user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
@@ -51,9 +49,6 @@ def apply_rounded(root, radius=12):
     if not hwnd:
         return None
 
-    # ── 路径 1: Win11 DWM 原生圆角（抗锯齿, 最优）──
-    # Win10 上该属性不存在 → E_INVALIDARG(-2147024809), ctypes 把
-    # FAILED HRESULT 转成 OSError, 需捕获后走回退路径
     if _dwmapi is not None:
         try:
             pref = wintypes.DWORD(DWMWCP_ROUND)
@@ -65,30 +60,25 @@ def apply_rounded(root, radius=12):
         except OSError:
             pass
 
-    # ── 路径 2: Win10 SetWindowRgn 区域裁剪 ──
+    # ── Win10 回退: 对窗口矩形整体裁剪（保留标题栏）──
     state = {"dims": None}
 
     def _apply():
-        w, h = root.winfo_width(), root.winfo_height()
-        if w < 20 or h < 20:
-            return
-        # 客户区原点 → 窗口坐标偏移（扣除不可见缩放边框）
-        pt = wintypes.POINT(0, 0)
-        _user32.ClientToScreen(hwnd, ctypes.byref(pt))
         rc = wintypes.RECT()
         _user32.GetWindowRect(hwnd, ctypes.byref(rc))
-        ox, oy = pt.x - rc.left, pt.y - rc.top
-        dims = (ox, oy, w, h)
-        if state["dims"] == dims:      # 尺寸没变不重复裁
+        w, h = rc.right - rc.left, rc.bottom - rc.top
+        if w < 20 or h < 20:
+            return
+        dims = (w, h)
+        if state["dims"] == dims:
             return
         state["dims"] = dims
-        # 椭圆宽高 = radius*2 → 圆角半径 = radius; +1 覆盖右下边缘像素
+        # 圆角画在窗口矩形四角; +1 覆盖右下边缘像素。
+        # 标题栏(含拖动区/最小化/关闭按钮)完整保留在裁剪区内。
         rgn = _gdi32.CreateRoundRectRgn(
-            ox, oy, ox + w + 1, oy + h + 1, radius * 2, radius * 2)
-        # 系统接管 region 所有权, 旧 region 由系统自动释放
+            0, 0, w + 1, h + 1, radius * 2, radius * 2)
         _user32.SetWindowRgn(hwnd, rgn, True)
 
     _apply()
-    # 拖拽缩放时跟随重裁（after_idle 去抖到布局完成后）
     root.bind("<Configure>", lambda e: root.after_idle(_apply), add="+")
     return "rgn"

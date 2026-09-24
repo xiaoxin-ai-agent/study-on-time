@@ -26,6 +26,8 @@ import winreg
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from theme import Theme, set_theme, mix, lighten, darken
+from icon_loader import get_photo, icon_path
+from rounded_widgets import attach_tooltip
 from rounded_widgets import (RoundedFrame, RoundedButton, IconButton,
                              ToggleSwitch, NumberStepper, DropdownButton,
                              draw_icon, round_rect)
@@ -61,6 +63,7 @@ class StudyOnTimeApp:
             on_phase_end=self._on_phase_end,
         )
         self.alert_popup = None
+        self._minimized = False
         self.visual = VisualEffect(self)
         self.notifier.set_visual_effect(self.visual)
         self.tray = SystemTray(self)
@@ -82,10 +85,20 @@ class StudyOnTimeApp:
     # ─────────── 窗口设置 ───────────
     def _setup_window(self):
         self.root.title("StudyOnTime 专注时间助手")
+        self._set_window_icon(self.root)
         self.root.geometry("520x760")
         self.root.minsize(500, 720)
         self.root.configure(bg=Theme.bg)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        # 无边框窗口: 去系统标题栏, 用自绘头部(见 _build_header)
+        # 先 withdraw → overrideredirect → deiconify, 确保任务栏图标保留
+        self.root.withdraw()
+        self.root.overrideredirect(True)
+        self.root.after(0, self.root.deiconify)
+        # overrideredirect 会让 Tk 加 WS_EX_TOOLWINDOW(任务栏不显示图标),
+        # map 之后强制改成 WS_EX_APPWINDOW 恢复任务栏图标
+        self.root.after(30, self._fix_taskbar_style)
 
         # 窗口圆角（Win11 DWM 原生 / Win10 区域裁剪回退）
         def _apply_corner():
@@ -135,12 +148,24 @@ class StudyOnTimeApp:
         header.pack(fill="x", padx=20, pady=(14, 8))
         self._reg(header)
 
-        dot = tk.Canvas(header, width=12, height=12, bg=T.bg,
-                        highlightthickness=0, bd=0)
-        dot.create_oval(1, 1, 11, 11, fill=T.accent, outline="")
-        dot.pack(side="left", pady=(6, 0))
-        self._reg(dot)
-        self._logo_dot = dot
+        # 无边框窗口: 头部即标题栏 —— 绑定拖动
+        self._make_draggable(header)
+        for w in header.winfo_children():
+            pass  # 子控件单独绑(见下)
+
+        logo = tk.Label(header, bg=T.bg, bd=0)
+        photo = get_photo(32, master=header)
+        if photo:
+            logo.configure(image=photo, width=32, height=32)
+            logo.image = photo
+        else:
+            dot = tk.Canvas(header, width=12, height=12, bg=T.bg,
+                            highlightthickness=0, bd=0)
+            dot.create_oval(1, 1, 11, 11, fill=T.accent, outline="")
+            logo = dot
+        logo.pack(side="left", pady=(2, 0))
+        self._reg(logo)
+        self._logo_dot = logo
 
         self._reg(tk.Label(header, text="StudyOnTime", font=(FONT, 15, "bold"),
                            bg=T.bg, fg=T.fg), "fg").pack(side="left", padx=(8, 6))
@@ -149,22 +174,47 @@ class StudyOnTimeApp:
         btns.pack(side="right")
         self._reg(btns)
 
+        # 无边框窗口控制钮: 关闭 / 最小化在最右(视觉从右往左:
+        # 关闭 | 最小化 ‖ 设置 | 迷你 | 统计 | 主题)
+        self.close_btn = IconButton(btns, "close", command=self._on_close,
+                                    size=34, icon_size=14,
+                                    fg=T.subtle, hover_bg="#e5484d", hover_fg="#ffffff",
+                                    tooltip="关闭")
+        self.close_btn.pack(side="right", padx=(2, 0))
+        self.mini_btn = IconButton(btns, "minimize", command=self._minimize_window,
+                                   size=34, icon_size=14,
+                                   fg=T.subtle, hover_bg=T.btn_active, hover_fg=T.fg,
+                                   tooltip="最小化")
+        self.mini_btn.pack(side="right", padx=2)
+        self._ctrl_btns = (self.close_btn, self.mini_btn)
+
         dark = self.config.get("dark_theme", False)
+        self.gear_btn = IconButton(btns, "gear", command=self._open_settings,
+                                   fg=T.subtle, hover_bg=T.btn_active, hover_fg=T.fg,
+                                   tooltip="设置")
+        self.gear_btn.pack(side="right", padx=2)
+        self.pip_btn = IconButton(btns, "pip", command=self._enter_mini_mode,
+                                  fg=T.subtle, hover_bg=T.btn_active, hover_fg=T.fg,
+                                  tooltip="迷你模式")
+        self.pip_btn.pack(side="right", padx=2)
+        self.stats_btn = IconButton(btns, "chart", command=self._open_stats,
+                                    fg=T.subtle, hover_bg=T.btn_active, hover_fg=T.fg,
+                                    tooltip="专注统计")
+        self.stats_btn.pack(side="right", padx=2)
         self.theme_btn = IconButton(btns, "sun" if dark else "moon",
                                     command=self._toggle_theme,
-                                    fg=T.subtle, hover_bg=T.btn_active, hover_fg=T.fg)
-        self.theme_btn.pack(side="left", padx=2)
-        self.stats_btn = IconButton(btns, "chart", command=self._open_stats,
-                                    fg=T.subtle, hover_bg=T.btn_active, hover_fg=T.fg)
-        self.stats_btn.pack(side="left", padx=2)
-        self.pip_btn = IconButton(btns, "pip", command=self._enter_mini_mode,
-                                  fg=T.subtle, hover_bg=T.btn_active, hover_fg=T.fg)
-        self.pip_btn.pack(side="left", padx=2)
-        self.gear_btn = IconButton(btns, "gear", command=self._open_settings,
-                                   fg=T.subtle, hover_bg=T.btn_active, hover_fg=T.fg)
-        self.gear_btn.pack(side="left", padx=2)
+                                    fg=T.subtle, hover_bg=T.btn_active, hover_fg=T.fg,
+                                    tooltip="深色/浅色主题")
+        self.theme_btn.pack(side="right", padx=2)
         self._header_icon_btns = [self.theme_btn, self.stats_btn,
-                                  self.pip_btn, self.gear_btn]
+                                  self.pip_btn, self.gear_btn,
+                                  self.mini_btn, self.close_btn]
+
+        # 拖动: logo / 标题文字也作为拖动热区(按钮除外)
+        self._make_draggable(self._logo_dot)
+        for w in header.winfo_children():
+            if isinstance(w, tk.Label):
+                self._make_draggable(w)
 
     # ---- 任务输入卡 ----
     def _build_task_card(self):
@@ -230,7 +280,8 @@ class StudyOnTimeApp:
 
         self.rewind_btn = IconButton(ctl, "rewind", command=self._rewind, size=36,
                                      icon_size=17, fg=T.subtle,
-                                     hover_bg=T.btn_active, hover_fg=T.fg)
+                                     hover_bg=T.btn_active, hover_fg=T.fg,
+                                     tooltip="回退5分钟")
         self.rewind_btn.pack(side="left", padx=(0, 12), pady=18)
 
         btn_size = 72
@@ -244,15 +295,18 @@ class StudyOnTimeApp:
         self._main_btn_canvas.bind("<Button-1>", lambda e: self._toggle_start())
         self._main_btn_canvas.bind("<Enter>", lambda e: self._draw_main_btn(hover=True))
         self._main_btn_canvas.bind("<Leave>", lambda e: self._draw_main_btn(hover=False))
+        self._main_btn_tip = attach_tooltip(self._main_btn_canvas, "开始专注")
 
         self.skip_btn = IconButton(ctl, "skip", command=self._skip, size=36,
                                    icon_size=17, fg=T.subtle,
-                                   hover_bg=T.btn_active, hover_fg=T.fg)
+                                   hover_bg=T.btn_active, hover_fg=T.fg,
+                                     tooltip="跳过当前阶段")
         self.skip_btn.pack(side="left", padx=(12, 0), pady=18)
 
         self.stop_btn = IconButton(ctl, "stop", command=self._stop, size=36,
                                    icon_size=17, fg=T.subtle,
-                                   hover_bg=T.btn_active, hover_fg=T.fg)
+                                   hover_bg=T.btn_active, hover_fg=T.fg,
+                                     tooltip="停止本次专注")
         self.stop_btn.pack(side="left", padx=(12, 0), pady=18)
         self._card_icon_btns = [self.rewind_btn, self.skip_btn, self.stop_btn]
 
@@ -366,6 +420,73 @@ class StudyOnTimeApp:
                         foreground=T.fg, borderwidth=0)
         style.map("Treeview", background=[("selected", T.accent)])
 
+    # ─────────── 窗口图标 ───────────
+    def _set_window_icon(self, win):
+        """给 Toplevel/主窗 设置应用图标（任务栏/Alt-Tab/标题栏）"""
+        try:
+            photo = get_photo(256, master=win)
+            if photo:
+                win.iconphoto(True, photo)   # True=后续窗口默认继承
+        except Exception:
+            pass
+        # Windows 下再设 iconbitmap (ICO 原生, 任务栏/进程管理器最稳)
+        try:
+            import os
+            ico = icon_path("StudyOnTime.ico")
+            if os.path.exists(ico):
+                win.iconbitmap(ico)
+        except Exception:
+            pass
+
+    # ─────────── 无边框窗口 ───────────
+    def _fix_taskbar_style(self):
+        """overrideredirect 窗口默认被加 WS_EX_TOOLWINDOW(不进任务栏),
+        改为 WS_EX_APPWINDOW 恢复任务栏图标显示"""
+        try:
+            import ctypes
+            from ctypes import wintypes
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+            if not hwnd:
+                return
+            GWL_EXSTYLE = -20
+            WS_EX_TOOLWINDOW = 0x00000080
+            WS_EX_APPWINDOW = 0x00040000
+            user32 = ctypes.windll.user32
+            style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            style = (style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
+            user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+            # 触发任务栏刷新
+            user32.ShowWindow(hwnd, 0)   # SW_HIDE
+            user32.ShowWindow(hwnd, 8)   # SW_SHOWNA
+        except Exception:
+            pass
+
+    # ─────────── 无边框窗口 ───────────
+    def _make_draggable(self, widget):
+        """无边框窗口拖动: 在控件上按住左键拖动整个窗口"""
+        widget.bind("<ButtonPress-1>", self._on_drag_start, add="+")
+        widget.bind("<B1-Motion>", self._on_drag_motion, add="+")
+
+    def _on_drag_start(self, event):
+        self._drag_x = event.x
+        self._drag_y = event.y
+
+    def _on_drag_motion(self, event):
+        dx = event.x - self._drag_x
+        dy = event.y - self._drag_y
+        x = self.root.winfo_x() + dx
+        y = self.root.winfo_y() + dy
+        self.root.geometry(f"+{x}+{y}")
+
+    def _minimize_window(self):
+        """无边框窗口的最小化: withdraw + 托盘仍在, 任务栏点 exe/托盘恢复"""
+        self.root.withdraw()
+        self._minimized = True
+
+    def restore_from_taskbar(self):
+        self.root.deiconify()
+        self._minimized = False
+
     # ─────────── 主题切换 ───────────
     def _toggle_theme(self):
         dark = not self.config.get("dark_theme", False)
@@ -415,7 +536,7 @@ class StudyOnTimeApp:
         self.theme_btn.set_icon("sun" if T.name == "dark" else "moon")
 
         # 静态图标重绘
-        self._logo_dot.itemconfig(1, fill=T.accent)
+        # logo 图标随主题无需变色（PNG 自带渐变）
         self._redraw_static_icon(self._task_icon, "edit", T.subtle)
         self._redraw_static_icon(self._flame_icon, "flame", T.pomo)
         self._redraw_static_icon(self._music_icon, "music", T.subtle)
@@ -705,6 +826,7 @@ class StudyOnTimeApp:
         popup.configure(bg=T.bg)
         popup.geometry("400x180")
         popup.attributes("-topmost", True)
+        self._set_window_icon(popup)
         # 不设置 transient：主窗最小化（迷你模式）时 transient 弹窗会被连带隐藏
         popup.resizable(False, False)
 
@@ -734,10 +856,10 @@ class StudyOnTimeApp:
                    hover_fg=T.fg).pack(side="right", padx=(6, 0))
 
         tk.Label(inner, text=message, font=(FONT, 10),
-                 bg=T.card, fg=T.subtle, justify="center").pack(pady=(8, 12))
+                 bg=T.card, fg=T.subtle, justify="center").pack(fill="x", pady=(8, 12))
 
         btn_row = tk.Frame(inner, bg=T.card)
-        btn_row.pack(pady=(0, 12))
+        btn_row.pack(fill="x", pady=(0, 12))
 
         if alert_type == "focus":
             btn1_text, btn1_color = "开始休息", T.brk
@@ -747,11 +869,12 @@ class StudyOnTimeApp:
         RoundedButton(btn_row, text=btn1_text, font=(FONT, 10, "bold"),
                       bg=btn1_color, fg="#ffffff", hover=lighten(btn1_color, 0.12),
                       radius=10, padx=18, pady=8,
-                      command=self._on_alert_confirm).pack(side="left", padx=4)
+                      command=self._on_alert_confirm).pack(side="left", expand=True, padx=4)
         RoundedButton(btn_row, text="停止铃声", font=(FONT, 10),
                       bg=T.btn, fg=T.fg, hover=T.btn_active,
                       radius=10, padx=14, pady=8,
-                      command=self._on_alert_stop_sound).pack(side="left", padx=4)
+                      command=self._on_alert_stop_sound,
+                      tooltip="停止铃声").pack(side="left", expand=True, padx=4)
 
         self.alert_popup = popup
 
@@ -760,6 +883,7 @@ class StudyOnTimeApp:
         if self.alert_popup and self.alert_popup.winfo_exists():
             self.alert_popup.destroy()
         self.alert_popup = None
+        self._minimized = False
         if self.engine.is_alerting:
             self.engine.confirm_alert()
 
@@ -770,6 +894,7 @@ class StudyOnTimeApp:
         if self.alert_popup and self.alert_popup.winfo_exists():
             self.alert_popup.destroy()
         self.alert_popup = None
+        self._minimized = False
 
     # ─────────── 显示更新 ───────────
     def _update_timer(self, remaining, total, phase):
@@ -810,6 +935,7 @@ class StudyOnTimeApp:
             self._set_phase_pill("专注中", T.pomo, T.focus_tint)
             self.cycle_label.config(text=f"第 {cycle} / {total_cycles} 轮")
             self._main_btn_icon = "pause"
+            self._main_btn_tip.set_text("暂停")
             self._draw_main_btn()
             self.skip_btn.config(state="normal")
             self.stop_btn.config(state="normal")
@@ -823,6 +949,7 @@ class StudyOnTimeApp:
             self._set_phase_pill(label, T.brk, T.rest_tint)
             self.cycle_label.config(text=f"已完成 {cycle} / {total_cycles} 轮")
             self._main_btn_icon = "pause"
+            self._main_btn_tip.set_text("暂停")
             self._draw_main_btn()
             self.skip_btn.config(state="normal")
             self.stop_btn.config(state="normal")
@@ -834,6 +961,7 @@ class StudyOnTimeApp:
         elif phase == Phase.PAUSED:
             self._set_phase_pill("已暂停", T.PAUSE, T.warn_tint)
             self._main_btn_icon = "play"
+            self._main_btn_tip.set_text("继续")
             self._draw_main_btn()
             self.skip_btn.config(state="disabled")
             self.stop_btn.config(state="normal")
@@ -843,6 +971,7 @@ class StudyOnTimeApp:
         elif phase == Phase.ALERTING:
             self._set_phase_pill("时间到", T.warn, T.warn_tint)
             self._main_btn_icon = "play"
+            self._main_btn_tip.set_text("确认进入休息")
             self._draw_main_btn()
             self.skip_btn.config(state="normal")
             self.stop_btn.config(state="normal")
@@ -863,6 +992,7 @@ class StudyOnTimeApp:
         self._ring_canvas.itemconfig(self._endtime_text, text="")
         self._ring_canvas.itemconfig(self._overtime_text, text="")
         self._main_btn_icon = "play"
+        self._main_btn_tip.set_text("开始专注")
         self._draw_main_btn()
         self.skip_btn.config(state="disabled")
         self.stop_btn.config(state="disabled")
@@ -896,7 +1026,8 @@ class StudyOnTimeApp:
 
     # ─────────── 迷你模式 ───────────
     def _enter_mini_mode(self):
-        self.root.iconify()
+        # 无边框窗口不能 iconify(override-redirect 冲突), 用 withdraw
+        self.root.withdraw()
         self.mini.show()
 
     # ─────────── 按钮事件 ───────────
@@ -1002,6 +1133,8 @@ class StudyOnTimeApp:
 
     # ─────────── 托盘 ───────────
     def _show_from_tray(self):
+        if getattr(self, "_minimized", False):
+            self._minimized = False
         self.root.deiconify()
         self.root.lift()
         self.root.focus_force()

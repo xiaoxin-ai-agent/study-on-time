@@ -140,6 +140,10 @@ def _icon_minus(c, cx, cy, s, color, wd, bg):
     _L(c, [cx - s * 0.24, cy, cx + s * 0.24, cy], color, wd)
 
 
+def _icon_minimize(c, cx, cy, s, color, wd, bg):
+    _L(c, [cx - s * 0.18, cy + s * 0.12, cx + s * 0.18, cy + s * 0.12], color, wd)
+
+
 def _icon_close(c, cx, cy, s, color, wd, bg):
     _L(c, [cx - s * 0.2, cy - s * 0.2, cx + s * 0.2, cy + s * 0.2], color, wd)
     _L(c, [cx - s * 0.2, cy + s * 0.2, cx + s * 0.2, cy - s * 0.2], color, wd)
@@ -217,6 +221,7 @@ ICONS = {
     "gear": _icon_gear, "sun": _icon_sun, "moon": _icon_moon,
     "pip": _icon_pip, "chevron": _icon_chevron, "check": _icon_check,
     "plus": _icon_plus, "minus": _icon_minus, "close": _icon_close,
+    "minimize": _icon_minimize,
     "trash": _icon_trash, "edit": _icon_edit, "music": _icon_music,
     "flame": _icon_flame, "bell": _icon_bell, "clock": _icon_clock,
     "target": _icon_target, "coffee": _icon_coffee,
@@ -281,16 +286,28 @@ class RoundedFrame(tk.Frame):
         self._sync_size()
 
     def _sync_size(self):
-        """把 inner 的请求尺寸同步给 canvas window（驱动外框撑开）"""
+        """把 inner 的请求尺寸同步给 canvas window（驱动外框撑开）
+
+        若外框已被布局管理器拉伸（fill="both"/expand），则让 inner 跟随外框
+        宽度铺满（内容用 fill="x" 时会横向填满），避免右侧留大片空白。
+        """
         w = self.inner.winfo_reqwidth()
         h = self.inner.winfo_reqheight()
         x = self._pad_x
         y = self._pad_y
-        if self._anchor == "center":
-            outer_w = self.winfo_width()
-            outer_h = self.winfo_height()
+        outer_w = self.winfo_width()
+        outer_h = self.winfo_height()
+        stretched = outer_w > 1 and outer_w > w + self._pad_x * 2
+        if stretched:
+            # 跟随外框: inner 填满外框减去 padding
+            w = max(w, outer_w - self._pad_x * 2)
+        if self._anchor == "center" and not stretched:
             if outer_w > w:
                 x = (outer_w - w) / 2
+            if outer_h > h:
+                y = (outer_h - h) / 2
+        elif stretched:
+            x = self._pad_x
             if outer_h > h:
                 y = (outer_h - h) / 2
         self.canvas.coords(self._win, x, y)
@@ -336,7 +353,8 @@ class RoundedButton(tk.Canvas):
 
     def __init__(self, parent, text="", icon=None, command=None, font=("Segoe UI", 10),
                  bg="#e5e3e0", fg="#2d2b30", hover="#d4d2ce", outline="",
-                 radius=10, padx=12, pady=6, width=None, height=None, **kw):
+                 radius=10, padx=12, pady=6, width=None, height=None,
+                 tooltip=None, **kw):
         self._txt = text
         self._icon = icon
         self._cmd = command
@@ -373,6 +391,8 @@ class RoundedButton(tk.Canvas):
 
         self.bind("<Button-1>", self._on_press)
         self.bind("<ButtonRelease-1>", self._on_release)
+        if tooltip:
+            attach_tooltip(self, tooltip)
         self.bind("<Enter>", lambda e: self._set_hover(True))
         self.bind("<Leave>", self._on_leave)
 
@@ -463,11 +483,77 @@ class RoundedButton(tk.Canvas):
 
 
 # ═══════════════════ 图标按钮 ═══════════════════
+class Tooltip:
+    """轻量悬浮提示: 延迟 500ms 显示, 无边框黑底白字小窗"""
+
+    def __init__(self, widget, text, delay=500):
+        self.widget = widget
+        self.text = text
+        self.delay = delay
+        self._after_id = None
+        self._tip = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress-1>", self._hide, add="+")
+
+    def set_text(self, text):
+        self.text = text
+
+    def _schedule(self, event=None):
+        self._cancel()
+        self._after_id = self.widget.after(self.delay, self._show)
+
+    def _cancel(self):
+        if self._after_id:
+            self.widget.after_cancel(self._after_id)
+            self._after_id = None
+
+    def _show(self):
+        if self._tip or not self.text:
+            return
+        x = self.widget.winfo_rootx() + self.widget.winfo_width() // 2
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        self._tip = tw = tk.Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        tw.wm_geometry(f"+{x}+{y}")
+        # 无边框窗口上 Toplevel 需要置顶否则可能被盖住
+        try:
+            tw.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        tk.Label(tw, text=self.text, bg="#2a2d35", fg="#f5f6fa",
+                 font=("Segoe UI", 9), padx=8, pady=3, bd=0).pack()
+        # 鼠标已离开则不显示
+        try:
+            wx, wy = self.widget.winfo_pointerx(), self.widget.winfo_pointery()
+            rx, ry = self.widget.winfo_rootx(), self.widget.winfo_rooty()
+            ww, wh = self.widget.winfo_width(), self.widget.winfo_height()
+            if not (rx <= wx < rx + ww and ry <= wy < ry + wh):
+                self._hide()
+        except Exception:
+            pass
+
+    def _hide(self, event=None):
+        self._cancel()
+        if self._tip:
+            try:
+                self._tip.destroy()
+            except Exception:
+                pass
+            self._tip = None
+
+
+def attach_tooltip(widget, text, delay=500):
+    """给任意控件挂 tooltip"""
+    return Tooltip(widget, text, delay)
+
+
 class IconButton(tk.Canvas):
-    """矢量图标按钮: 默认透明底, hover 显示圆角底色"""
+    """矢量图标按钮: 默认透明底, hover 显示圆角底色, 可选 tooltip"""
 
     def __init__(self, parent, icon, command=None, size=30, icon_size=15,
-                 fg="#7a8194", hover_bg="#d9dde5", hover_fg=None, radius=8):
+                 fg="#7a8194", hover_bg="#d9dde5", hover_fg=None, radius=8,
+                 tooltip=None):
         self._icon = icon
         self._cmd = command
         self._size = size
@@ -486,6 +572,8 @@ class IconButton(tk.Canvas):
                          highlightthickness=0, bd=0, cursor="hand2")
         self._draw()
         self.bind("<Button-1>", self._on_click)
+        if tooltip:
+            attach_tooltip(self, tooltip)
         self.bind("<Enter>", lambda e: self._set_hover(True))
         self.bind("<Leave>", lambda e: self._set_hover(False))
 
